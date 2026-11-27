@@ -4,9 +4,9 @@ use std::{
 };
 
 use sapsan::{
-    Certificate, Channel, Client, DisconnectReason, Event, Fingerprint, Limits, ReliableOrdered,
-    ReplacePending, ReturnFull, SendError, SendOutcome, Server, ServerConfig, Trace, Unreliable,
-    channels,
+    AdaptiveRetry, Certificate, Channel, Client, DeficitRoundRobin, DisconnectReason, Event,
+    Fingerprint, Limits, ReliableOrdered, ReplacePending, ReturnFull, SendError, SendOutcome,
+    Server, ServerConfig, Trace, Unreliable, channels,
 };
 
 type Reliable = Channel<ReliableOrdered, ReturnFull, 2, 8000, 4000>;
@@ -38,9 +38,11 @@ fn advance(now: &mut Instant) {
 
 #[test]
 fn encrypted_messages_and_queue_pressure() {
+    type ConfiguredServer = Server<Layout, DeficitRoundRobin, AdaptiveRetry, 1281, 2>;
+    type ConfiguredClient = Client<Layout, DeficitRoundRobin, AdaptiveRetry, 1281, 2>;
     let identity = certificate();
     let pin = identity.fingerprint();
-    let mut server = Server::<Layout>::bind(
+    let mut server = ConfiguredServer::bind(
         ("127.0.0.1", 0),
         identity,
         ServerConfig::default(),
@@ -48,7 +50,7 @@ fn encrypted_messages_and_queue_pressure() {
     )
     .unwrap();
     let mut now = Instant::now();
-    let mut client = Client::<Layout>::connect(
+    let mut client = ConfiguredClient::connect(
         ("127.0.0.1", 0),
         server.local_addr().unwrap(),
         pin,

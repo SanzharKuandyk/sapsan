@@ -5,12 +5,9 @@ edition = "2024"
 rust-version = "1.100"
 
 [workspace]
-members = ["crates/sapsan-core"]
+members = ["crates/sapsan-core", "crates/sapsan-transport"]
 resolver = "3"
 
 [dependencies]
 sapsan-core = { path = "crates/sapsan-core", version = "0.1.0" }
-dimpl = { version = "0.9.0", default-features = false, features = ["rust-crypto"] }
-p256 = { version = "0.14.0", default-features = false, features = ["pkcs8"] }
-rand = "0.10.3"
-sha2 = { version = "0.11.1", default-features = false }
+sapsan-transport = { path = "crates/sapsan-transport", version = "0.1.0" }

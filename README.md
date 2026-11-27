@@ -31,6 +31,30 @@ maximum-sized message per slot in the channel's configured receive budget. Queue
 bytes are allocated on demand. Use `send_keyed` with `ReplacePending` to replace
 eligible pending messages by key. Send failures return the submitted payload.
 
+`channels!` validates wire IDs and receive limits at build time and emits
+the encoded channel layout as constant bytes.
+
+The endpoint type can also select its UDP scratch size and the cap on packets
+received or scheduled for sending in each polling pass.
+Use the same scratch size on both sides. This example gives DTLS up to 1,280
+bytes per UDP datagram and leaves one extra byte to detect truncated reads.
+
+```rust
+use sapsan::{AdaptiveRetry, Client, DeficitRoundRobin, Server};
+
+type GameServer = Server<Channels, DeficitRoundRobin, AdaptiveRetry, 1281, 64>;
+type GameClient = Client<Channels, DeficitRoundRobin, AdaptiveRetry, 1281, 64>;
+```
+
+## Code structure
+
+- `sapsan` owns the client and server APIs, UDP sockets, and application admission.
+- `sapsan-transport` owns DTLS, certificate checks, and protected datagrams.
+  The caller drives it with datagrams and time and confirms when a ciphertext
+  datagram is accepted. An unconfirmed datagram is available on the next poll.
+- `sapsan-core` owns channel policies, queues, application framing, reassembly,
+  and reliability.
+
 ## Checks
 
 ```sh

@@ -1,0 +1,252 @@
+//! Packet scheduling, preparation and socket-send accounting.
+
+use super::{Candidate, Connection, Trace};
+use crate::{ChannelSet, FRAGMENT_SIZE, PACKET_SIZE, RetryTiming, channel::Part, wire};
+use std::time::{Duration, Instant};
+
+const PROBE_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy)]
+enum Frame {
+    Data {
+        index: usize,
+        part: usize,
+        size: usize,
+    },
+    Ack {
+        id: u64,
+        bits: u64,
+    },
+    Credit,
+    Probe,
+}
+
+impl Frame {
+    fn size(self) -> usize {
+        match self {
+            Self::Data { size, .. } => wire::DATA_HEADER + size,
+            Self::Ack { .. } => 26,
+            Self::Credit => 10,
+            Self::Probe => 2,
+        }
+    }
+}
+
+pub(super) enum Commit {
+    Data { channel: u8, id: u64, part: usize },
+    Ack { channel: u8, id: u64, bits: u64 },
+    Credit { channel: u8, base: u64 },
+    Probe { channel: u8 },
+}
+
+impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
+    /// Appends all currently eligible channels to the driver's scratch list.
+    pub fn candidates(&self, client: u64, now: Instant, output: &mut Vec<Candidate>) {
+        if !self.prepared.is_empty() || self.next_send.is_some_and(|deadline| now < deadline) {
+            return;
+        }
+        for &channel in C::ids() {
+            if let Some(frame) = self.frame(channel, now) {
+                output.push(Candidate {
+                    client,
+                    channel,
+                    bytes: frame.size(),
+                });
+            }
+        }
+    }
+
+    fn frame(&self, channel: u8, now: Instant) -> Option<Frame> {
+        let state = self.channels.channel(channel)?;
+        let spec = state.spec();
+        let buffers = state.buffers();
+        if let Some((&id, &bits)) = buffers.acknowledgments.first_key_value() {
+            return Some(Frame::Ack { id, bits });
+        }
+        if buffers.credit {
+            return Some(Frame::Credit);
+        }
+        if let Some((index, part)) =
+            buffers.candidate(spec, now, &self.retry, self.inflight, self.window)
+        {
+            let size = (buffers.out[index].payload.len() - part * FRAGMENT_SIZE).min(FRAGMENT_SIZE);
+            return Some(Frame::Data { index, part, size });
+        }
+        if spec.mode.reliable()
+            && buffers.out.iter().any(|entry| entry.id.is_none())
+            && buffers.next_send.saturating_sub(buffers.remote_base) >= spec.window()
+            && buffers.next_probe.is_none_or(|deadline| now >= deadline)
+        {
+            return Some(Frame::Probe);
+        }
+        None
+    }
+
+    /// Builds one packet. Call `sent` after the socket accepts it.
+    ///
+    /// Keep the resulting bytes across backpressure. A prepared message is
+    /// reserved for transmission and is ineligible for queue replacement.
+    pub fn prepare(&mut self, first: u8, now: Instant, output: &mut Vec<u8>) -> bool {
+        if !self.prepared.is_empty() || self.next_send.is_some_and(|deadline| now < deadline) {
+            return false;
+        }
+        output.clear();
+        let mut fresh = 0;
+        for channel in
+            std::iter::once(first).chain(C::ids().iter().copied().filter(|id| *id != first))
+        {
+            let Some(frame) = self.frame(channel, now) else {
+                continue;
+            };
+            if frame.size() > PACKET_SIZE - output.len() {
+                continue;
+            }
+            let Some(state) = self.channels.channel_mut(channel) else {
+                continue;
+            };
+            let buffers = state.buffers_mut();
+            let commit = match frame {
+                Frame::Data { index, part, size } => {
+                    let entry = &mut buffers.out[index];
+                    let is_fresh = matches!(entry.parts[part], Part::Unsent);
+                    if is_fresh && self.inflight + fresh >= self.window {
+                        continue;
+                    }
+                    fresh += usize::from(is_fresh);
+                    let id = match entry.id {
+                        Some(id) => id,
+                        None => {
+                            let Some(next) = buffers.next_send.checked_add(1) else {
+                                continue;
+                            };
+                            let id = buffers.next_send;
+                            buffers.next_send = next;
+                            entry.id = Some(id);
+                            id
+                        }
+                    };
+                    let offset = part * FRAGMENT_SIZE;
+                    wire::data(
+                        output,
+                        channel,
+                        id,
+                        part,
+                        entry.payload.len(),
+                        &entry.payload[offset..offset + size],
+                    );
+                    Commit::Data { channel, id, part }
+                }
+                Frame::Ack { id, bits } => {
+                    wire::ack(output, channel, id, bits, buffers.base);
+                    Commit::Ack { channel, id, bits }
+                }
+                Frame::Credit => {
+                    wire::credit(output, channel, buffers.base);
+                    Commit::Credit {
+                        channel,
+                        base: buffers.base,
+                    }
+                }
+                Frame::Probe => {
+                    wire::probe(output, channel);
+                    Commit::Probe { channel }
+                }
+            };
+            self.prepared.push(commit);
+        }
+        self.prepared_bytes = output.len();
+        !output.is_empty()
+    }
+
+    /// Commits the prepared frames and starts their timers.
+    pub fn sent(&mut self, now: Instant) {
+        if self.prepared.is_empty() {
+            return;
+        }
+        self.record(Trace::PacketSent {
+            bytes: self.prepared_bytes,
+            frames: self.prepared.len(),
+        });
+        let mut prepared = std::mem::take(&mut self.prepared);
+        for commit in prepared.drain(..) {
+            self.commit(commit, now);
+        }
+        self.prepared = prepared;
+        let delay = (self.sample / self.window as u32).max(Duration::from_millis(1));
+        self.next_send = now.checked_add(delay);
+    }
+
+    fn commit(&mut self, commit: Commit, now: Instant) {
+        let channel = match commit {
+            Commit::Data { channel, .. }
+            | Commit::Ack { channel, .. }
+            | Commit::Credit { channel, .. }
+            | Commit::Probe { channel } => channel,
+        };
+        let Some(state) = self.channels.channel_mut(channel) else {
+            return;
+        };
+        let reliable = state.spec().mode.reliable();
+        let buffers = state.buffers_mut();
+        match commit {
+            Commit::Data { id, part, .. } => {
+                let Some(entry) = buffers.out.iter_mut().find(|entry| entry.id == Some(id)) else {
+                    return;
+                };
+                let previous = entry.parts[part];
+                let retry = matches!(previous, Part::Sent { .. });
+                entry.parts[part] = match previous {
+                    Part::Unsent if reliable => {
+                        self.inflight += 1;
+                        Part::Sent {
+                            at: now,
+                            attempt: 0,
+                        }
+                    }
+                    Part::Sent { attempt, .. } => {
+                        if self
+                            .last_loss
+                            .is_none_or(|last| now.saturating_duration_since(last) >= self.sample)
+                        {
+                            self.window = (self.window / 2).max(2);
+                            self.last_loss = Some(now);
+                        }
+                        Part::Sent {
+                            at: now,
+                            attempt: attempt.saturating_add(1),
+                        }
+                    }
+                    Part::Unsent => {
+                        self.best_effort.insert((channel, id, part), now);
+                        self.inflight += 1;
+                        Part::Acked
+                    }
+                    _ => Part::Acked,
+                };
+                if !reliable {
+                    buffers.remove_finished();
+                }
+                self.record(Trace::Sent {
+                    channel,
+                    message: id,
+                    part,
+                    retry,
+                });
+            }
+            Commit::Ack { id, bits, .. } => {
+                if let Some(remaining) = buffers.acknowledgments.get_mut(&id) {
+                    *remaining &= !bits;
+                    if *remaining == 0 {
+                        buffers.acknowledgments.remove(&id);
+                    }
+                }
+            }
+            Commit::Credit { base, .. } => {
+                if buffers.base == base {
+                    buffers.credit = false;
+                }
+            }
+            Commit::Probe { .. } => buffers.next_probe = now.checked_add(PROBE_INTERVAL),
+        }
+    }
+}

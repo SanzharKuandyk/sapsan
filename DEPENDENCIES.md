@@ -9,7 +9,7 @@ release with credible unresolved compromise evidence before building.
 
 ## Initial DTLS profile
 
-The lockfile selects dimpl 0.9.0 with its RustCrypto provider and disables the
+The `sapsan-transport` crate uses dimpl 0.9.0 with its RustCrypto provider and disables the
 default provider and certificate-generation features. This avoids a bundled
 native crypto build. Sapsan uses SHA-256 to check certificate pins and uses
 the already selected P-256 and rand packages for the local signing key dimpl

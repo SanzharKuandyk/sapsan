@@ -638,16 +638,23 @@ dependencies = [
 name = "sapsan"
 version = "0.1.0"
 dependencies = [
- "dimpl",
- "p256",
- "rand",
  "sapsan-core",
- "sha2",
+ "sapsan-transport",
 ]
 
 [[package]]
 name = "sapsan-core"
 version = "0.1.0"
+
+[[package]]
+name = "sapsan-transport"
+version = "0.1.0"
+dependencies = [
+ "dimpl",
+ "p256",
+ "rand",
+ "sha2",
+]
 
 [[package]]
 name = "sec1"
