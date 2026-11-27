@@ -34,17 +34,6 @@ impl Default for Limits {
     }
 }
 
-/// An eligible frame supplied to the scheduler.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Candidate {
-    /// Connection identifier supplied by the driver.
-    pub client: u64,
-    /// Channel wire ID.
-    pub channel: u8,
-    /// Encoded frame size.
-    pub bytes: usize,
-}
-
 /// A decision recorded by the message core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trace {

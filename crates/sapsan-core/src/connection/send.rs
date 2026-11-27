@@ -1,7 +1,7 @@
 //! Packet scheduling, preparation and socket-send accounting.
 
-use super::{Candidate, Connection, Trace};
-use crate::{ChannelSet, FRAGMENT_SIZE, PACKET_SIZE, RetryTiming, channel::Part, wire};
+use super::{Connection, Trace};
+use crate::{ChannelSet, FRAGMENT_SIZE, PACKET_SIZE, ReadySend, RetryTiming, channel::Part, wire};
 use std::time::{Duration, Instant};
 
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
@@ -40,20 +40,25 @@ pub(super) enum Commit {
 }
 
 impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
-    /// Appends all currently eligible channels to the driver's scratch list.
-    pub fn candidates(&self, client: u64, now: Instant, output: &mut Vec<Candidate>) {
+    /// Appends queued work that can use the next packet for this client.
+    pub fn ready_sends(&self, client: u64, now: Instant, output: &mut Vec<ReadySend>) {
         if !self.prepared.is_empty() || self.next_send.is_some_and(|deadline| now < deadline) {
             return;
         }
         for &channel in C::ids() {
             if let Some(frame) = self.frame(channel, now) {
-                output.push(Candidate {
+                output.push(ReadySend {
                     client,
                     channel,
                     bytes: frame.size(),
                 });
             }
         }
+    }
+
+    #[doc(hidden)]
+    pub fn candidates(&self, client: u64, now: Instant, output: &mut Vec<ReadySend>) {
+        self.ready_sends(client, now, output);
     }
 
     fn frame(&self, channel: u8, now: Instant) -> Option<Frame> {

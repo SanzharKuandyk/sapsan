@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use sapsan_core::{
-    AdaptiveRetry, Channel, Connection, Limits, Pending, QueueStrategy, ReliableOrdered,
-    ReliableUnordered, ReturnFull, SendError, SendOutcome, Trace, Unreliable, channels,
+    AdaptiveRetry, Channel, Connection, Limits, Pending, QueueStrategy, ReadySend, ReliableOrdered,
+    ReliableUnordered, ReturnFull, Scheduler, SendError, SendOutcome, Trace, Unreliable, channels,
 };
 
 type Ordered = Channel<ReliableOrdered, ReturnFull, 8, 16000, 3000, 4, 12000>;
@@ -53,6 +53,44 @@ fn emit(link: &mut Link, channel: u8, now: Instant) -> Option<Vec<u8>> {
     } else {
         None
     }
+}
+
+#[test]
+fn scheduler_changes_packet_order_while_messages_keep_their_channels() {
+    #[derive(Default)]
+    struct UnorderedFirst;
+
+    impl Scheduler for UnorderedFirst {
+        fn select(&mut self, ready: &[ReadySend]) -> Option<usize> {
+            ready
+                .iter()
+                .position(|send| send.channel == Layout::UNORDERED)
+        }
+    }
+
+    let (mut sender, mut receiver) = (new_link(), new_link());
+    let now = Instant::now();
+    send(&mut sender, Layout::ORDERED, b"ordered".to_vec()).unwrap();
+    send(&mut sender, Layout::UNORDERED, b"unordered".to_vec()).unwrap();
+
+    let mut ready = Vec::new();
+    sender.ready_sends(42, now, &mut ready);
+    let selected = UnorderedFirst.select(&ready).unwrap();
+    let packet = emit(&mut sender, ready[selected].channel, now).unwrap();
+    receiver.ingest(&packet, now);
+
+    let channels: Vec<_> = std::iter::from_fn(|| sender.next_trace())
+        .filter_map(|event| match event {
+            Trace::Sent { channel, .. } => Some(channel),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(channels, [Layout::UNORDERED, Layout::ORDERED]);
+    assert_eq!(receiver.receive(Layout::ORDERED), Some(b"ordered".to_vec()));
+    assert_eq!(
+        receiver.receive(Layout::UNORDERED),
+        Some(b"unordered".to_vec())
+    );
 }
 
 #[test]

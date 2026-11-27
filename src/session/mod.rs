@@ -1,85 +1,91 @@
 //! Admission and message state for one protected connection.
 
 mod admission;
+mod protection;
 
-use sapsan_core::{ChannelSet, Connection, Limits, RetryTiming};
-use sapsan_transport::{
-    Fingerprint, HANDSHAKE_TIMEOUT, Poll, ServerIdentity, Transport, TransportConfig,
-    TransportError,
-};
+use sapsan_core::{ChannelSet, Connection, Limits, ReadySend, RetryTiming};
 use std::{
     io,
     net::{SocketAddr, UdpSocket},
     time::{Duration, Instant},
 };
 
-use crate::{ClientId, DisconnectReason, socket::send_datagram};
+use crate::{ClientId, DisconnectReason, Fingerprint};
 
 pub(crate) use admission::MAX_CREDENTIAL;
 use admission::{Reply, Role};
+pub(crate) use protection::ServerProtection;
+use protection::{Output, ProtectedConnection};
 
+const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(15);
 
+struct Admitted<C, R> {
+    id: ClientId,
+    messages: Connection<C, R>,
+}
+
 pub(crate) struct Session<C, R> {
-    transport: Transport,
+    protection: ProtectedConnection,
     role: Role,
-    core_packet: bool,
+    packet_waiting_for_socket: bool,
     response: Option<Reply>,
     deadline: Instant,
     next_control: Instant,
     last_activity: Instant,
-    pub(crate) id: Option<ClientId>,
-    pub(crate) core: Option<Connection<C, R>>,
+    admitted: Option<Admitted<C, R>>,
 }
 
 impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
-    pub(crate) fn server(
-        config: &TransportConfig,
-        identity: &ServerIdentity,
-        wire: Vec<u8>,
-        now: Instant,
-    ) -> Self {
-        Self::new(
-            Transport::server(config, identity, now),
-            Role::Server { wire },
-            now,
-        )
+    pub(crate) fn server(protection: &ServerProtection, wire: Vec<u8>, now: Instant) -> Self {
+        Self::new(protection.start(now), Role::Server { wire }, now)
     }
 
     pub(crate) fn client(
-        config: &TransportConfig,
+        max_datagram: usize,
         pin: Fingerprint,
         wire: Vec<u8>,
         credential: &[u8],
         now: Instant,
     ) -> io::Result<Self> {
         Ok(Self::new(
-            Transport::client(config, pin, now)?,
+            ProtectedConnection::connect(pin, max_datagram, now)?,
             Role::client(wire, credential),
             now,
         ))
     }
 
-    fn new(transport: Transport, role: Role, now: Instant) -> Self {
+    fn new(protection: ProtectedConnection, role: Role, now: Instant) -> Self {
         Self {
-            transport,
+            protection,
             role,
-            core_packet: false,
+            packet_waiting_for_socket: false,
             response: None,
-            deadline: now + HANDSHAKE_TIMEOUT,
+            deadline: now + ADMISSION_TIMEOUT,
             next_control: now,
             last_activity: now,
-            id: None,
-            core: None,
+            admitted: None,
         }
     }
 
-    pub(crate) fn input(&mut self, packet: &[u8]) -> Result<(), DisconnectReason> {
-        self.transport.input(packet).map_err(Into::into)
+    pub(crate) fn id(&self) -> Option<ClientId> {
+        self.admitted.as_ref().map(|client| client.id)
     }
 
-    pub(crate) fn advance(&mut self, now: Instant) -> Result<(), DisconnectReason> {
-        let expired = if self.id.is_some() {
+    pub(crate) fn messages(&self) -> Option<&Connection<C, R>> {
+        self.admitted.as_ref().map(|client| &client.messages)
+    }
+
+    pub(crate) fn messages_mut(&mut self) -> Option<&mut Connection<C, R>> {
+        self.admitted.as_mut().map(|client| &mut client.messages)
+    }
+
+    pub(crate) fn receive_datagram(&mut self, packet: &[u8]) -> Result<(), DisconnectReason> {
+        self.protection.receive(packet)
+    }
+
+    pub(crate) fn advance_time(&mut self, now: Instant) -> Result<(), DisconnectReason> {
+        let expired = if self.admitted.is_some() {
             now.saturating_duration_since(self.last_activity) >= IDLE
         } else {
             now >= self.deadline
@@ -87,13 +93,13 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
         if expired {
             return Err(DisconnectReason::Timeout);
         }
-        if let Some(core) = &mut self.core {
-            core.expire(now);
+        if let Some(messages) = self.messages_mut() {
+            messages.expire(now);
         }
-        self.transport.advance(now).map_err(Into::into)
+        self.protection.tick(now)
     }
 
-    pub(crate) fn drain<const BUFFER: usize>(
+    pub(crate) fn flush<const BUFFER: usize>(
         &mut self,
         socket: &UdpSocket,
         address: SocketAddr,
@@ -103,28 +109,20 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
     ) -> io::Result<Option<DisconnectReason>> {
         let mut output = [0; BUFFER];
         for _ in 0..64 {
-            let plaintext = match self.transport.poll(&mut output) {
-                Poll::Progress => continue,
-                Poll::Datagram(datagram) => {
-                    if !send_datagram(socket, address, datagram.bytes())? {
-                        break;
-                    }
-                    datagram.sent();
-                    continue;
-                }
-                Poll::Plaintext(bytes) => bytes,
-                Poll::Idle(_) => {
-                    if self.core_packet {
-                        if let Some(core) = &mut self.core {
-                            core.sent(now);
+            let plaintext = match self.protection.flush_next(socket, address, &mut output)? {
+                Output::Progress => continue,
+                Output::Plaintext(bytes) => bytes,
+                Output::Flushed => {
+                    if self.packet_waiting_for_socket {
+                        if let Some(messages) = self.messages_mut() {
+                            messages.sent(now);
                         }
-                        self.core_packet = false;
+                        self.packet_waiting_for_socket = false;
                     }
                     break;
                 }
-                Poll::AmplificationLimited => break,
-                Poll::BufferTooSmall { .. } => return Ok(Some(DisconnectReason::Transport)),
-                Poll::Closed(error) => return Ok(Some(error.into())),
+                Output::Blocked => break,
+                Output::Closed(reason) => return Ok(Some(reason)),
             };
             if let Err(reason) = self.application(plaintext, now, limits, admit) {
                 return Ok(Some(reason));
@@ -133,30 +131,34 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
         Ok(None)
     }
 
-    pub(crate) fn available(&self) -> bool {
-        self.transport.ready()
-            && !self.transport.blocked()
-            && !self.core_packet
+    pub(crate) fn ready_sends(&self, client: u64, now: Instant, ready: &mut Vec<ReadySend>) {
+        if self.protection.can_send()
+            && !self.packet_waiting_for_socket
             && self.response.is_none()
+            && let Some(messages) = self.messages()
+        {
+            messages.ready_sends(client, now, ready);
+        }
     }
 
-    pub(crate) fn data(&mut self, packet: &[u8]) -> Result<(), DisconnectReason> {
-        self.transport.send(packet)?;
-        self.core_packet = true;
-        Ok(())
+    pub(crate) fn prepare_send(
+        &mut self,
+        first_channel: u8,
+        now: Instant,
+        packet: &mut Vec<u8>,
+    ) -> Result<bool, DisconnectReason> {
+        if !self
+            .messages_mut()
+            .is_some_and(|messages| messages.prepare(first_channel, now, packet))
+        {
+            return Ok(false);
+        }
+        self.protection.queue(packet)?;
+        self.packet_waiting_for_socket = true;
+        Ok(true)
     }
 
     pub(crate) fn close(&mut self) {
-        self.transport.close();
-    }
-}
-
-impl From<TransportError> for DisconnectReason {
-    fn from(error: TransportError) -> Self {
-        match error {
-            TransportError::Certificate => Self::Certificate,
-            TransportError::Closed => Self::Closed,
-            TransportError::NotReady | TransportError::Protocol => Self::Transport,
-        }
+        self.protection.close();
     }
 }

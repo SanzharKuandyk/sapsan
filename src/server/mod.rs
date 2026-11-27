@@ -4,12 +4,11 @@ mod driver;
 
 use crate::{
     AdaptiveRetry, Certificate, ChannelSet, ClientId, DeficitRoundRobin, DisconnectReason, Event,
-    Limits, Message, RetryTiming, Scheduler, SendError, SendOutcome, Trace,
-    session::Session,
+    Limits, Message, ReadySend, RetryTiming, Scheduler, SendError, SendOutcome, Trace,
+    session::{ServerProtection, Session},
     socket::{DEFAULT_BUFFER, DEFAULT_PACKET_LIMIT, bind, validate_profile},
 };
-use sapsan_core::{Candidate, Connection};
-use sapsan_transport::{ServerIdentity, TransportConfig};
+use sapsan_core::Connection;
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
@@ -56,15 +55,14 @@ pub struct Server<
 > {
     socket: UdpSocket,
     config: ServerConfig,
-    identity: ServerIdentity,
-    transport: TransportConfig,
+    protection: ServerProtection,
     wire: Vec<u8>,
     sessions: BTreeMap<SocketAddr, Session<C, R>>,
     clients: BTreeMap<ClientId, SocketAddr>,
     next_id: u64,
     authorizer: Box<Authorize>,
     scheduler: S,
-    candidates: Vec<Candidate>,
+    ready: Vec<ReadySend>,
     addresses: Vec<SocketAddr>,
     packet: Vec<u8>,
     events: VecDeque<Event>,
@@ -81,7 +79,7 @@ impl<
 {
     /// Binds a UDP socket and installs the game's credential check.
     ///
-    /// The callback is invoked on the tick thread after DTLS and wire negotiation.
+    /// `tick` calls the callback after establishing the protected connection.
     /// Return true to admit the caller. Credentials up to 256 bytes are supported.
     ///
     /// # Errors
@@ -106,20 +104,19 @@ impl<
                 "invalid server capacity",
             ));
         }
-        let identity = identity.into_server_identity()?;
+        let protection = ServerProtection::new(identity, UDP_BUFFER - 1)?;
         let socket = bind(addr)?;
         Ok(Self {
             socket,
             config,
-            identity,
-            transport: TransportConfig::new(UDP_BUFFER - 1)?,
+            protection,
             wire: layout.wire_settings(),
             sessions: BTreeMap::new(),
             clients: BTreeMap::new(),
             next_id: 1,
             authorizer: Box::new(authorize),
             scheduler: S::default(),
-            candidates: Vec::new(),
+            ready: Vec::new(),
             addresses: Vec::new(),
             packet: Vec::new(),
             events: VecDeque::new(),
@@ -132,7 +129,9 @@ impl<
         self.socket.local_addr()
     }
 
-    /// Queues an owned message for a client.
+    /// Queues a message for the given client on the channel you choose.
+    ///
+    /// Call `tick` to send queued messages. Success means the queue accepted the payload.
     pub fn send(
         &mut self,
         client: ClientId,
@@ -163,19 +162,19 @@ impl<
         let used: usize = self
             .sessions
             .values()
-            .filter_map(|state| state.core.as_ref())
+            .filter_map(Session::messages)
             .map(Connection::queued_bytes)
             .sum();
         let max = self.config.send_bytes;
-        let Some(core) = self
+        let Some(messages) = self
             .clients
             .get(&client)
             .and_then(|addr| self.sessions.get_mut(addr))
-            .and_then(|state| state.core.as_mut())
+            .and_then(Session::messages_mut)
         else {
             return Err(SendError::Disconnected(message));
         };
-        core.send(channel, key, message, max, max.saturating_sub(used))
+        messages.send(channel, key, message, max, max.saturating_sub(used))
     }
 
     /// Takes the next complete message from the requested channel.
@@ -190,8 +189,8 @@ impl<
             if let Some(message) = self
                 .sessions
                 .get_mut(addr)
-                .and_then(|state| state.core.as_mut())
-                .and_then(|core| core.receive(channel))
+                .and_then(Session::messages_mut)
+                .and_then(|messages| messages.receive(channel))
             {
                 self.receive_cursor = Some(id);
                 return Some((id, message));
@@ -210,7 +209,7 @@ impl<
     /// Returns the next trace event retained for a connected client.
     pub fn next_trace(&mut self, client: ClientId) -> Option<Trace> {
         let state = self.sessions.get_mut(self.clients.get(&client)?)?;
-        state.core.as_mut()?.next_trace()
+        state.messages_mut()?.next_trace()
     }
 
     /// Closes an admitted connection. The close message is best effort.
@@ -221,13 +220,13 @@ impl<
         if let Some(state) = self.sessions.get_mut(&addr) {
             state.close();
         }
-        self.drive(addr, now, false)?;
+        self.flush_session(addr, now)?;
         self.remove(addr, DisconnectReason::Closed);
         Ok(())
     }
 
     fn remove(&mut self, address: SocketAddr, reason: DisconnectReason) {
-        if let Some(id) = self.sessions.remove(&address).and_then(|state| state.id)
+        if let Some(id) = self.sessions.remove(&address).and_then(|state| state.id())
             && self.clients.remove(&id).is_some()
         {
             self.record(Event::Disconnected(Some(id), reason));

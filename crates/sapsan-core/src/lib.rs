@@ -10,13 +10,17 @@ mod wire;
 #[doc(hidden)]
 pub use channel::ChannelDefinition;
 pub use channel::{
-    Channel, ChannelSet, ChannelState, Delivery, Pending, QueueStrategy, ReliableOrdered,
-    ReliableUnordered, ReplacePending, ReturnFull, SendError, SendOutcome, Unreliable,
+    Channel, ChannelLimits, ChannelSet, ChannelState, Delivery, Pending, QueueStrategy,
+    ReliableOrdered, ReliableUnordered, ReplacePending, ReturnFull, SendError, SendOutcome,
+    Unreliable,
 };
-pub use connection::{Candidate, Connection, Limits, Trace};
+pub use connection::{Connection, Limits, Trace};
 #[doc(hidden)]
 pub use layout::{encode_layout, validate_layout};
-pub use strategy::{AdaptiveRetry, DeficitRoundRobin, RetryTiming, Scheduler};
+pub use strategy::{AdaptiveRetry, DeficitRoundRobin, ReadySend, RetryTiming, Scheduler};
+
+#[doc(hidden)]
+pub type Candidate = ReadySend;
 
 /// Largest application packet handed to the protected transport.
 pub const PACKET_SIZE: usize = 1100;

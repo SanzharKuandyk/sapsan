@@ -1,13 +1,14 @@
-//! Public client API and socket polling.
+//! Public client API.
+
+mod driver;
 
 use crate::{
     AdaptiveRetry, ChannelSet, ClientId, DeficitRoundRobin, DisconnectReason, Event, Fingerprint,
-    Limits, Message, RetryTiming, Scheduler, SendError, SendOutcome, Trace,
+    Limits, Message, ReadySend, RetryTiming, Scheduler, SendError, SendOutcome, Trace,
     session::{MAX_CREDENTIAL, Session},
-    socket::{DEFAULT_BUFFER, DEFAULT_PACKET_LIMIT, bind, receive_from, validate_profile},
+    socket::{DEFAULT_BUFFER, DEFAULT_PACKET_LIMIT, bind, validate_profile},
 };
-use sapsan_core::{Candidate, Connection};
-use sapsan_transport::TransportConfig;
+use sapsan_core::Connection;
 use std::{
     collections::VecDeque,
     io,
@@ -30,7 +31,7 @@ pub struct Client<
     session: Option<Session<C, R>>,
     limits: Limits,
     scheduler: S,
-    candidates: Vec<Candidate>,
+    ready: Vec<ReadySend>,
     packet: Vec<u8>,
     events: VecDeque<Event>,
 }
@@ -69,16 +70,10 @@ impl<
         Ok(Self {
             socket,
             remote,
-            session: Some(Session::client(
-                &TransportConfig::new(UDP_BUFFER - 1)?,
-                pin,
-                wire,
-                credential,
-                now,
-            )?),
+            session: Some(Session::client(UDP_BUFFER - 1, pin, wire, credential, now)?),
             limits,
             scheduler: S::default(),
-            candidates: Vec::new(),
+            ready: Vec::new(),
             packet: Vec::new(),
             events: VecDeque::new(),
         })
@@ -91,10 +86,12 @@ impl<
 
     /// Returns the client identifier once admitted.
     pub fn id(&self) -> Option<ClientId> {
-        self.session.as_ref()?.id
+        self.session.as_ref()?.id()
     }
 
-    /// Queues an owned message for the server.
+    /// Queues a message for the server on the channel you choose.
+    ///
+    /// Call `tick` to send queued messages. Success means the queue accepted the payload.
     pub fn send(&mut self, channel: u8, message: Message) -> Result<SendOutcome, SendError> {
         self.send_inner(channel, None, message)
     }
@@ -115,15 +112,15 @@ impl<
         key: Option<u64>,
         message: Message,
     ) -> Result<SendOutcome, SendError> {
-        let Some(core) = self.session.as_mut().and_then(|state| state.core.as_mut()) else {
+        let Some(messages) = self.session.as_mut().and_then(Session::messages_mut) else {
             return Err(SendError::Disconnected(message));
         };
-        core.send(channel, key, message, self.limits.send_bytes, usize::MAX)
+        messages.send(channel, key, message, self.limits.send_bytes, usize::MAX)
     }
 
     /// Takes the next complete message from the server on this channel.
     pub fn receive(&mut self, channel: u8) -> Option<Message> {
-        self.session.as_mut()?.core.as_mut()?.receive(channel)
+        self.session.as_mut()?.messages_mut()?.receive(channel)
     }
 
     /// Returns the next retained connection event.
@@ -133,88 +130,14 @@ impl<
 
     /// Returns the next retained trace event.
     pub fn next_trace(&mut self) -> Option<Trace> {
-        self.session.as_mut()?.core.as_mut()?.next_trace()
-    }
-
-    /// Advances the client using a monotonically increasing time.
-    ///
-    /// # Errors
-    /// Returns unexpected socket errors. Connection failures are reported as events.
-    pub fn tick(&mut self, now: Instant) -> io::Result<()> {
-        let Some(state) = &mut self.session else {
-            return Ok(());
-        };
-        let previous = state.id;
-        let mut buffer = [0; UDP_BUFFER];
-        let mut refuse = |_: &[u8]| None;
-        for _ in 0..PACKETS_PER_TICK {
-            let Some((size, addr)) = receive_from(&self.socket, &mut buffer)? else {
-                break;
-            };
-            if addr != self.remote || size >= UDP_BUFFER {
-                continue;
-            }
-            if let Err(reason) = state.input(&buffer[..size]) {
-                self.end(reason);
-                return Ok(());
-            }
-            if let Some(reason) = state.drain::<UDP_BUFFER>(
-                &self.socket,
-                self.remote,
-                now,
-                self.limits,
-                &mut refuse,
-            )? {
-                self.end(reason);
-                return Ok(());
-            }
-        }
-        if let Err(reason) = state.advance(now).and_then(|()| state.control(now)) {
-            self.end(reason);
-            return Ok(());
-        }
-        if let Some(reason) =
-            state.drain::<UDP_BUFFER>(&self.socket, self.remote, now, self.limits, &mut refuse)?
-        {
-            self.end(reason);
-            return Ok(());
-        }
-        if let Some(id) = state.id.filter(|_| previous.is_none()) {
-            self.events.push_back(Event::Connected(id));
-        }
-        if state.available()
-            && let Some(core) = &mut state.core
-        {
-            self.candidates.clear();
-            core.candidates(0, now, &mut self.candidates);
-            let selected = self
-                .scheduler
-                .select(&self.candidates)
-                .and_then(|index| self.candidates.get(index));
-            if selected
-                .is_some_and(|candidate| core.prepare(candidate.channel, now, &mut self.packet))
-            {
-                if let Err(reason) = state.data(&self.packet) {
-                    self.end(reason);
-                } else if let Some(reason) = state.drain::<UDP_BUFFER>(
-                    &self.socket,
-                    self.remote,
-                    now,
-                    self.limits,
-                    &mut refuse,
-                )? {
-                    self.end(reason);
-                }
-            }
-        }
-        Ok(())
+        self.session.as_mut()?.messages_mut()?.next_trace()
     }
 
     /// Closes the session. The close message is best effort.
     pub fn disconnect(&mut self, now: Instant) -> io::Result<()> {
         if let Some(state) = &mut self.session {
             state.close();
-            let _ = state.drain::<UDP_BUFFER>(
+            let _ = state.flush::<UDP_BUFFER>(
                 &self.socket,
                 self.remote,
                 now,
@@ -228,7 +151,8 @@ impl<
 
     fn end(&mut self, reason: DisconnectReason) {
         if let Some(state) = self.session.take() {
-            self.events.push_back(Event::Disconnected(state.id, reason));
+            self.events
+                .push_back(Event::Disconnected(state.id(), reason));
         }
     }
 }

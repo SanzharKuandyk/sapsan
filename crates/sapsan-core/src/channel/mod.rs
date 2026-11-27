@@ -1,11 +1,11 @@
 //! Concrete channels and the runtime state shared by their send and receive paths.
 
 mod delivery;
+mod limits;
 mod queue;
 mod receive;
 mod send;
 
-use crate::FRAGMENT_SIZE;
 use receive::Assembly;
 use send::{Outgoing, SendLimits};
 use std::{
@@ -16,22 +16,23 @@ use std::{
 
 use delivery::DeliveryMode;
 pub use delivery::{Delivery, ReliableOrdered, ReliableUnordered, Unreliable};
+pub use limits::ChannelLimits;
 pub use queue::{Pending, QueueStrategy, ReplacePending, ReturnFull, SendError, SendOutcome};
 pub(crate) use send::{Part, retry_delay};
 
 /// Concrete state for one channel with compile-time limits.
 ///
-/// `MESSAGE` greater than `FRAGMENT_SIZE` enables fragmentation. Reliable
-/// channels reserve receive credit in units of `MESSAGE` bytes. Queue payloads
-/// are allocated on demand.
+/// Use [`channel_type!`](crate::channel_type) with [`ChannelLimits`] to name
+/// individual limits. A maximum message size above 1,000 bytes enables
+/// fragmentation. Queue payloads are allocated on demand.
 pub struct Channel<
     Mode = ReliableOrdered,
     Policy = ReturnFull,
-    const SEND_SLOTS: usize = 64,
-    const SEND_BYTES: usize = 65536,
-    const MESSAGE: usize = FRAGMENT_SIZE,
-    const RECEIVE_SLOTS: usize = 16,
-    const RECEIVE_BYTES: usize = 65536,
+    const SEND_SLOTS: usize = { ChannelLimits::DEFAULT.send_slots },
+    const SEND_BYTES: usize = { ChannelLimits::DEFAULT.send_bytes },
+    const MESSAGE: usize = { ChannelLimits::DEFAULT.max_message_bytes },
+    const RECEIVE_SLOTS: usize = { ChannelLimits::DEFAULT.receive_slots },
+    const RECEIVE_BYTES: usize = { ChannelLimits::DEFAULT.receive_bytes },
 > {
     policy: Policy,
     buffers: Buffers,

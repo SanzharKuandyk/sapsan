@@ -1,6 +1,6 @@
 //! Protected application admission and keepalive messages.
 
-use super::Session;
+use super::{Admitted, Session};
 use crate::{ClientId, DisconnectReason};
 use sapsan_core::{ChannelSet, Connection, Limits, PACKET_SIZE, RetryTiming};
 use std::time::{Duration, Instant};
@@ -61,7 +61,7 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
         self.last_activity = now;
         match (packet.split_first(), &self.role) {
             (Some((&JOIN, data)), Role::Server { wire }) => {
-                if let Some(id) = self.id {
+                if let Some(id) = self.id() {
                     self.response = Some(Reply::Accepted(id));
                     return Ok(());
                 }
@@ -84,7 +84,7 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
                     }
                 }
             }
-            (Some((&ACCEPT, data)), Role::Client { .. }) if self.id.is_none() => {
+            (Some((&ACCEPT, data)), Role::Client { .. }) if self.admitted.is_none() => {
                 if let Ok(bytes) = <[u8; 8]>::try_from(data) {
                     self.open(ClientId(u64::from_be_bytes(bytes)), limits)?;
                     if let Role::Client { join, .. } = &mut self.role {
@@ -93,7 +93,7 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
                     }
                 }
             }
-            (Some((&REJECT, data)), Role::Client { .. }) if self.id.is_none() => {
+            (Some((&REJECT, data)), Role::Client { .. }) if self.admitted.is_none() => {
                 return Err(if data == INCOMPATIBLE_LAYOUT.to_be_bytes() {
                     DisconnectReason::Incompatible
                 } else {
@@ -102,8 +102,8 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
             }
             (Some((&HEARTBEAT, [])), _) => {}
             (Some(_), _) => {
-                if let Some(core) = &mut self.core {
-                    core.ingest(packet, now);
+                if let Some(messages) = self.messages_mut() {
+                    messages.ingest(packet, now);
                 }
             }
             _ => {}
@@ -112,28 +112,28 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
     }
 
     fn open(&mut self, id: ClientId, limits: Limits) -> Result<(), DisconnectReason> {
-        self.core = Some(Connection::new(limits).map_err(|_| DisconnectReason::Transport)?);
-        self.id = Some(id);
+        let messages = Connection::new(limits).map_err(|_| DisconnectReason::Transport)?;
+        self.admitted = Some(Admitted { id, messages });
         Ok(())
     }
 
     pub(crate) fn control(&mut self, now: Instant) -> Result<(), DisconnectReason> {
-        if !self.transport.ready() || self.transport.blocked() || self.core_packet {
+        if !self.protection.can_send() || self.packet_waiting_for_socket {
             return Ok(());
         }
         if let Some(reply) = self.response.take() {
-            return self.transport.send(&reply.encode()).map_err(Into::into);
+            return self.protection.queue(&reply.encode());
         }
         if now >= self.next_control {
             if let Role::Client { join, .. } = &self.role
-                && self.id.is_none()
+                && self.admitted.is_none()
             {
-                self.transport.send(join)?;
+                self.protection.queue(join)?;
                 self.next_control = now + RETRY;
                 return Ok(());
             }
-            if self.id.is_some() {
-                self.transport.send(&[HEARTBEAT])?;
+            if self.admitted.is_some() {
+                self.protection.queue(&[HEARTBEAT])?;
                 self.next_control = now + Duration::from_secs(1);
             }
         }

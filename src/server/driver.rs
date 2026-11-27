@@ -4,8 +4,13 @@ use super::Server;
 use crate::{
     ChannelSet, ClientId, Event, RetryTiming, Scheduler, session::Session, socket::receive_from,
 };
-use sapsan_transport::is_client_hello;
 use std::{io, net::SocketAddr, time::Instant};
+
+#[derive(Clone, Copy)]
+enum Work {
+    Flush,
+    Advance,
+}
 
 impl<
     C: ChannelSet,
@@ -20,6 +25,12 @@ impl<
     /// # Errors
     /// Returns unexpected socket errors. Connection failures are reported as events.
     pub fn tick(&mut self, now: Instant) -> io::Result<()> {
+        self.receive_datagrams(now)?;
+        self.advance_sessions(now)?;
+        self.send_queued(now)
+    }
+
+    fn receive_datagrams(&mut self, now: Instant) -> io::Result<()> {
         let mut buffer = [0; UDP_BUFFER];
         for _ in 0..PACKETS_PER_TICK {
             let Some((size, addr)) = receive_from(&self.socket, &mut buffer)? else {
@@ -29,87 +40,87 @@ impl<
                 continue;
             }
             if !self.sessions.contains_key(&addr) {
-                if !is_client_hello(&buffer[..size])
+                if !self.protection.can_start(&buffer[..size])
                     || self.sessions.len().saturating_sub(self.clients.len())
                         >= self.config.max_handshakes
                 {
                     continue;
                 }
-                let state =
-                    Session::server(&self.transport, &self.identity, self.wire.clone(), now);
+                let state = Session::server(&self.protection, self.wire.clone(), now);
                 self.sessions.insert(addr, state);
             }
             if let Some(state) = self.sessions.get_mut(&addr)
-                && let Err(reason) = state.input(&buffer[..size])
+                && let Err(reason) = state.receive_datagram(&buffer[..size])
             {
                 self.remove(addr, reason);
                 continue;
             }
-            self.drive(addr, now, false)?;
+            self.flush_session(addr, now)?;
         }
 
+        Ok(())
+    }
+
+    fn advance_sessions(&mut self, now: Instant) -> io::Result<()> {
         let mut addresses = std::mem::take(&mut self.addresses);
         addresses.clear();
         addresses.extend(self.sessions.keys().copied());
         for &addr in &addresses {
-            self.drive(addr, now, true)?;
+            self.service_session(addr, now, Work::Advance)?;
         }
         self.addresses = addresses;
 
-        self.candidates.clear();
+        Ok(())
+    }
+
+    fn send_queued(&mut self, now: Instant) -> io::Result<()> {
+        self.ready.clear();
         for (&id, addr) in &self.clients {
-            if let Some(state) = self.sessions.get(addr).filter(|state| state.available())
-                && let Some(core) = &state.core
-            {
-                core.candidates(id.0, now, &mut self.candidates);
+            if let Some(state) = self.sessions.get(addr) {
+                state.ready_sends(id.0, now, &mut self.ready);
             }
         }
         for _ in 0..PACKETS_PER_TICK {
             let Some(candidate) = self
                 .scheduler
-                .select(&self.candidates)
-                .and_then(|index| self.candidates.get(index))
+                .select(&self.ready)
+                .and_then(|index| self.ready.get(index))
                 .copied()
             else {
                 break;
             };
             let id = ClientId(candidate.client);
-            self.candidates
-                .retain(|item| item.client != candidate.client);
+            self.ready.retain(|item| item.client != candidate.client);
             let Some(&addr) = self.clients.get(&id) else {
                 continue;
             };
             let Some(state) = self.sessions.get_mut(&addr) else {
                 continue;
             };
-            if state
-                .core
-                .as_mut()
-                .is_some_and(|core| core.prepare(candidate.channel, now, &mut self.packet))
-            {
-                match state.data(&self.packet) {
-                    Ok(()) => self.drive(addr, now, false)?,
-                    Err(reason) => self.remove(addr, reason),
-                }
+            match state.prepare_send(candidate.channel, now, &mut self.packet) {
+                Ok(true) => self.flush_session(addr, now)?,
+                Ok(false) => {}
+                Err(reason) => self.remove(addr, reason),
             }
         }
         Ok(())
     }
 
-    pub(super) fn drive(
-        &mut self,
-        addr: SocketAddr,
-        now: Instant,
-        advance: bool,
-    ) -> io::Result<()> {
+    pub(super) fn flush_session(&mut self, addr: SocketAddr, now: Instant) -> io::Result<()> {
+        self.service_session(addr, now, Work::Flush)
+    }
+
+    fn service_session(&mut self, addr: SocketAddr, now: Instant, work: Work) -> io::Result<()> {
         let Some(state) = self.sessions.get_mut(&addr) else {
             return Ok(());
         };
-        if advance && let Err(reason) = state.advance(now) {
+        if matches!(work, Work::Advance)
+            && let Err(reason) = state.advance_time(now)
+        {
             self.remove(addr, reason);
             return Ok(());
         }
-        let previous = state.id;
+        let previous = state.id();
         let limit = self.config.max_clients;
         let count = self.clients.len();
         let authorize = &mut self.authorizer;
@@ -123,17 +134,17 @@ impl<
             Some(id)
         };
         let limits = self.config.connection;
-        let closed = state.drain::<UDP_BUFFER>(&self.socket, addr, now, limits, &mut admit)?;
+        let closed = state.flush::<UDP_BUFFER>(&self.socket, addr, now, limits, &mut admit)?;
         let closed = match closed {
-            None if advance => match state.control(now) {
-                Ok(()) => state.drain::<UDP_BUFFER>(&self.socket, addr, now, limits, &mut admit)?,
+            None if matches!(work, Work::Advance) => match state.control(now) {
+                Ok(()) => state.flush::<UDP_BUFFER>(&self.socket, addr, now, limits, &mut admit)?,
                 Err(reason) => Some(reason),
             },
             closed => closed,
         };
         if let Some(reason) = closed {
             self.remove(addr, reason);
-        } else if let Some(id) = state.id.filter(|_| previous.is_none()) {
+        } else if let Some(id) = state.id().filter(|_| previous.is_none()) {
             self.clients.insert(id, addr);
             self.record(Event::Connected(id));
         }
