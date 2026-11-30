@@ -32,6 +32,43 @@ impl Default for ChannelLimits {
     }
 }
 
+/// Type-level declaration for applications using the typed channel syntax.
+pub struct Channel<
+    Mode = super::ReliableOrdered,
+    Policy = super::ReturnFull,
+    const SEND_SLOTS: usize = { ChannelLimits::DEFAULT.send_slots },
+    const SEND_BYTES: usize = { ChannelLimits::DEFAULT.send_bytes },
+    const MESSAGE: usize = { ChannelLimits::DEFAULT.max_message_bytes },
+    const RECEIVE_SLOTS: usize = { ChannelLimits::DEFAULT.receive_slots },
+    const RECEIVE_BYTES: usize = { ChannelLimits::DEFAULT.receive_bytes },
+>(std::marker::PhantomData<(Mode, Policy)>);
+
+#[doc(hidden)]
+pub trait ChannelDefinition {
+    type Policy: super::QueueStrategy;
+    const SPEC: crate::layout::Spec;
+}
+
+impl<
+    M: super::delivery::DeliveryMode,
+    P: super::QueueStrategy,
+    const S: usize,
+    const B: usize,
+    const N: usize,
+    const R: usize,
+    const RB: usize,
+> ChannelDefinition for Channel<M, P, S, B, N, R, RB>
+{
+    type Policy = P;
+    const SPEC: crate::layout::Spec = crate::layout::Spec::for_channel::<M, P>(ChannelLimits {
+        send_slots: S,
+        send_bytes: B,
+        max_message_bytes: N,
+        receive_slots: R,
+        receive_bytes: RB,
+    });
+}
+
 /// Builds a channel type from a delivery mode, a queue policy, and named limits.
 ///
 /// The limits must be a constant expression. Use `ChannelLimits::DEFAULT`

@@ -3,10 +3,11 @@
 mod driver;
 
 use crate::{
-    AdaptiveRetry, Certificate, ChannelSet, ClientId, DeficitRoundRobin, DisconnectReason, Event,
-    Limits, Message, ReadySend, RetryTiming, Scheduler, SendError, SendOutcome, Trace,
+    AdaptiveRetry, Certificate, ChannelSet, ClientId, DeficitRoundRobin, DisconnectReason,
+    EndpointProfile, Limits, Message, PlayerId, ReadySend, RetryTiming, Scheduler, SendError,
+    SendOutcome, ServerEvent, Trace,
     session::{ServerProtection, Session},
-    socket::{DEFAULT_BUFFER, DEFAULT_PACKET_LIMIT, bind, validate_profile},
+    socket::bind,
 };
 use sapsan_core::Connection;
 use std::{
@@ -15,7 +16,12 @@ use std::{
     net::{SocketAddr, ToSocketAddrs, UdpSocket},
     time::Instant,
 };
-type Authorize = dyn FnMut(&[u8]) -> bool + Send;
+type Authorize<Identity> = dyn FnMut(&[u8]) -> Option<Identity> + Send;
+
+struct ConnectedClient<Identity> {
+    address: SocketAddr,
+    player_id: Identity,
+}
 
 /// Resource limits for the server and each admitted connection.
 #[derive(Debug, Clone, Copy)]
@@ -44,54 +50,49 @@ impl Default for ServerConfig {
 
 /// Caller-driven network server.
 ///
-/// The final two const parameters select the UDP scratch size (including the
-/// truncation-detection byte) and the packet limit for each polling pass.
+/// The optional profile selects local polling and session settings.
 pub struct Server<
     C,
+    P = crate::DefaultProfile,
     S = DeficitRoundRobin,
     R = AdaptiveRetry,
-    const UDP_BUFFER: usize = DEFAULT_BUFFER,
-    const PACKETS_PER_TICK: usize = DEFAULT_PACKET_LIMIT,
+    Identity = PlayerId,
 > {
+    profile: std::marker::PhantomData<fn() -> P>,
     socket: UdpSocket,
     config: ServerConfig,
     protection: ServerProtection,
-    wire: Vec<u8>,
+    wire: &'static [u8],
     sessions: BTreeMap<SocketAddr, Session<C, R>>,
-    clients: BTreeMap<ClientId, SocketAddr>,
+    clients: BTreeMap<ClientId, ConnectedClient<Identity>>,
     next_id: u64,
-    authorizer: Box<Authorize>,
+    queued_bytes: usize,
+    authorizer: Box<Authorize<Identity>>,
     scheduler: S,
     ready: Vec<ReadySend>,
     addresses: Vec<SocketAddr>,
     packet: Vec<u8>,
-    events: VecDeque<Event>,
-    receive_cursor: Option<ClientId>,
+    events: VecDeque<ServerEvent<Identity>>,
+    receive_cursors: BTreeMap<u8, ClientId>,
 }
 
-impl<
-    C: ChannelSet,
-    S: Scheduler,
-    R: RetryTiming,
-    const UDP_BUFFER: usize,
-    const PACKETS_PER_TICK: usize,
-> Server<C, S, R, UDP_BUFFER, PACKETS_PER_TICK>
-{
+impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming> Server<C, P, S, R> {
     /// Binds a UDP socket and installs the game's credential check.
     ///
     /// `tick` calls the callback after establishing the protected connection.
-    /// Return true to admit the caller. Credentials up to 256 bytes are supported.
+    /// Return the authenticated player's ID to admit the connection, or `None` to
+    /// reject it. Credentials up to 256 bytes are supported.
     ///
     /// # Errors
     /// Returns an error if the socket cannot bind or the limits are invalid.
-    pub fn bind(
+    pub fn bind<Identity: Clone>(
         addr: impl ToSocketAddrs,
         identity: Certificate,
         config: ServerConfig,
-        authorize: impl FnMut(&[u8]) -> bool + Send + 'static,
-    ) -> io::Result<Self> {
-        validate_profile::<UDP_BUFFER, PACKETS_PER_TICK>();
-        let layout = Connection::<C, R>::new(config.connection)?;
+        authorize: impl FnMut(&[u8]) -> Option<Identity> + Send + 'static,
+    ) -> io::Result<Server<C, P, S, R, Identity>> {
+        const { P::SETTINGS.validate() };
+        let wire = Connection::<C, R>::admission_settings(config.connection)?;
         if config.max_clients == 0
             || config.max_handshakes == 0
             || config
@@ -104,29 +105,58 @@ impl<
                 "invalid server capacity",
             ));
         }
-        let protection = ServerProtection::new(identity, UDP_BUFFER - 1)?;
+        let protection = ServerProtection::new(identity, P::SETTINGS.max_datagram_bytes)?;
         let socket = bind(addr)?;
-        Ok(Self {
+        Ok(Server {
+            profile: std::marker::PhantomData,
             socket,
             config,
             protection,
-            wire: layout.wire_settings(),
+            wire,
             sessions: BTreeMap::new(),
             clients: BTreeMap::new(),
             next_id: 1,
+            queued_bytes: 0,
             authorizer: Box::new(authorize),
             scheduler: S::default(),
             ready: Vec::new(),
             addresses: Vec::new(),
             packet: Vec::new(),
             events: VecDeque::new(),
-            receive_cursor: None,
+            receive_cursors: BTreeMap::new(),
         })
     }
+}
 
+impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming, Identity: Clone>
+    Server<C, P, S, R, Identity>
+{
     /// Returns the bound socket address.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
+    }
+
+    /// Returns the player admitted on a currently connected client ID.
+    pub fn player_id(&self, client: ClientId) -> Option<Identity> {
+        self.clients
+            .get(&client)
+            .map(|client| client.player_id.clone())
+    }
+
+    /// Iterates over live connection IDs and their application identities in connection order.
+    pub fn connected_clients(&self) -> impl ExactSizeIterator<Item = (ClientId, &Identity)> {
+        self.clients
+            .iter()
+            .map(|(&id, client)| (id, &client.player_id))
+    }
+
+    /// Takes the next message from one specific connection and channel.
+    pub fn receive_from(&mut self, client: ClientId, channel: u8) -> Option<Message> {
+        let address = self.clients.get(&client)?.address;
+        self.sessions
+            .get_mut(&address)?
+            .messages_mut()?
+            .receive(channel)
     }
 
     /// Queues a message for the given client on the channel you choose.
@@ -159,40 +189,66 @@ impl<
         key: Option<u64>,
         message: Message,
     ) -> Result<SendOutcome, SendError> {
-        let used: usize = self
-            .sessions
-            .values()
-            .filter_map(Session::messages)
-            .map(Connection::queued_bytes)
-            .sum();
-        let max = self.config.send_bytes;
-        let Some(messages) = self
+        self.enqueue(client, message, |connection, payload, max, free| {
+            connection.send(channel, key, payload, max, free)
+        })
+    }
+
+    /// Queues one recipient's reference to an immutable message. Clone the Arc for each
+    /// recipient. Supply a key to use the channel's replacement policy.
+    pub fn send_shared(
+        &mut self,
+        client: ClientId,
+        channel: u8,
+        key: Option<u64>,
+        message: std::sync::Arc<[u8]>,
+    ) -> Result<SendOutcome, SendError<std::sync::Arc<[u8]>>> {
+        self.enqueue(client, message, |connection, payload, max, free| {
+            connection.send_shared(channel, key, payload, max, free)
+        })
+    }
+
+    fn enqueue<M>(
+        &mut self,
+        client: ClientId,
+        payload: M,
+        send: impl FnOnce(&mut Connection<C, R>, M, usize, usize) -> Result<SendOutcome, SendError<M>>,
+    ) -> Result<SendOutcome, SendError<M>> {
+        let Some(connection) = self
             .clients
             .get(&client)
-            .and_then(|addr| self.sessions.get_mut(addr))
+            .and_then(|client| self.sessions.get_mut(&client.address))
             .and_then(Session::messages_mut)
         else {
-            return Err(SendError::Disconnected(message));
+            return Err(SendError::Disconnected(payload));
         };
-        messages.send(channel, key, message, max, max.saturating_sub(used))
+        let before = connection.queued_bytes();
+        let maximum = self.config.send_bytes;
+        let result = send(connection, payload, maximum, maximum - self.queued_bytes);
+        self.queued_bytes = self.queued_bytes - before + connection.queued_bytes();
+        result
     }
 
     /// Takes the next complete message from the requested channel.
     pub fn receive(&mut self, channel: u8) -> Option<(ClientId, Message)> {
-        let cursor = self.receive_cursor.unwrap_or(ClientId(0));
+        let cursor = self
+            .receive_cursors
+            .get(&channel)
+            .copied()
+            .unwrap_or(ClientId(0));
         use std::ops::Bound::{Excluded, Unbounded};
-        for (&id, addr) in self
+        for (&id, client) in self
             .clients
             .range((Excluded(cursor), Unbounded))
             .chain(self.clients.range(..=cursor))
         {
             if let Some(message) = self
                 .sessions
-                .get_mut(addr)
+                .get_mut(&client.address)
                 .and_then(Session::messages_mut)
                 .and_then(|messages| messages.receive(channel))
             {
-                self.receive_cursor = Some(id);
+                self.receive_cursors.insert(channel, id);
                 return Some((id, message));
             }
         }
@@ -202,21 +258,22 @@ impl<
     /// Returns the oldest retained connection event.
     ///
     /// The queue retains up to twice the configured client capacity, with a minimum of 16 entries.
-    pub fn next_event(&mut self) -> Option<Event> {
+    pub fn next_event(&mut self) -> Option<ServerEvent<Identity>> {
         self.events.pop_front()
     }
 
     /// Returns the next trace event retained for a connected client.
     pub fn next_trace(&mut self, client: ClientId) -> Option<Trace> {
-        let state = self.sessions.get_mut(self.clients.get(&client)?)?;
+        let state = self.sessions.get_mut(&self.clients.get(&client)?.address)?;
         state.messages_mut()?.next_trace()
     }
 
     /// Closes an admitted connection. The close message is best effort.
     pub fn disconnect(&mut self, client: ClientId, now: Instant) -> io::Result<()> {
-        let Some(addr) = self.clients.get(&client).copied() else {
+        let Some(client) = self.clients.get(&client) else {
             return Ok(());
         };
+        let addr = client.address;
         if let Some(state) = self.sessions.get_mut(&addr) {
             state.close();
         }
@@ -226,14 +283,22 @@ impl<
     }
 
     fn remove(&mut self, address: SocketAddr, reason: DisconnectReason) {
-        if let Some(id) = self.sessions.remove(&address).and_then(|state| state.id())
-            && self.clients.remove(&id).is_some()
+        let Some(session) = self.sessions.remove(&address) else {
+            return;
+        };
+        self.queued_bytes -= session.queued_bytes();
+        if let Some(id) = session.id()
+            && let Some(client) = self.clients.remove(&id)
         {
-            self.record(Event::Disconnected(Some(id), reason));
+            self.record(ServerEvent::Disconnected {
+                client_id: id,
+                player_id: client.player_id,
+                reason,
+            });
         }
     }
 
-    fn record(&mut self, event: Event) {
+    fn record(&mut self, event: ServerEvent<Identity>) {
         let max = self.config.max_clients.saturating_mul(2).max(16);
         if self.events.len() == max {
             self.events.pop_front();

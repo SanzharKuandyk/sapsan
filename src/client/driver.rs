@@ -1,17 +1,10 @@
 //! Read incoming UDP, advance the connection, and send queued work.
 
 use super::Client;
-use crate::{ChannelSet, Event, RetryTiming, Scheduler, socket::receive_from};
+use crate::{ChannelSet, EndpointProfile, Event, RetryTiming, Scheduler, socket::receive_from};
 use std::{io, time::Instant};
 
-impl<
-    C: ChannelSet,
-    S: Scheduler,
-    R: RetryTiming,
-    const UDP_BUFFER: usize,
-    const PACKETS_PER_TICK: usize,
-> Client<C, S, R, UDP_BUFFER, PACKETS_PER_TICK>
-{
+impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming> Client<C, P, S, R> {
     /// Reads the socket, advances timers, and sends queued work.
     ///
     /// Supply a monotonically increasing clock. Use `next_event` to observe
@@ -20,25 +13,33 @@ impl<
     /// # Errors
     /// Returns unexpected socket errors. Connection failures are reported as events.
     pub fn tick(&mut self, now: Instant) -> io::Result<()> {
+        self.poll(now)?;
+        self.flush(now)
+    }
+
+    /// Reads UDP and advances protocol timers. May transmit handshake or pending transport records.
+    /// Call this before processing messages in a simulation loop.
+    pub fn poll(&mut self, now: Instant) -> io::Result<()> {
         let previous = self.id();
         self.receive_datagrams(now)?;
         self.advance_session(now)?;
         if let Some(id) = self.id().filter(|_| previous.is_none()) {
             self.events.push_back(Event::Connected(id));
         }
-        self.send_queued(now)
+        Ok(())
     }
 
     fn receive_datagrams(&mut self, now: Instant) -> io::Result<()> {
-        let mut buffer = [0; UDP_BUFFER];
-        for _ in 0..PACKETS_PER_TICK {
+        let mut scratch = [0; crate::socket::SCRATCH_BYTES];
+        let buffer = &mut scratch[..=P::SETTINGS.max_datagram_bytes];
+        for _ in 0..P::SETTINGS.packets_per_pass {
             let Some(session) = &mut self.session else {
                 break;
             };
-            let Some((size, addr)) = receive_from(&self.socket, &mut buffer)? else {
+            let Some((size, addr)) = receive_from(&self.socket, buffer)? else {
                 break;
             };
-            if addr != self.remote || size >= UDP_BUFFER {
+            if addr != self.remote || size > P::SETTINGS.max_datagram_bytes {
                 continue;
             }
             if let Err(reason) = session.receive_datagram(&buffer[..size]) {
@@ -64,7 +65,8 @@ impl<
         self.flush_session(now)
     }
 
-    fn send_queued(&mut self, now: Instant) -> io::Result<()> {
+    /// Schedules queued messages and protocol feedback. Call after producing outbound messages.
+    pub fn flush(&mut self, now: Instant) -> io::Result<()> {
         let Some(session) = &mut self.session else {
             return Ok(());
         };
@@ -89,13 +91,8 @@ impl<
 
     fn flush_session(&mut self, now: Instant) -> io::Result<()> {
         if let Some(session) = &mut self.session
-            && let Some(reason) = session.flush::<UDP_BUFFER>(
-                &self.socket,
-                self.remote,
-                now,
-                self.limits,
-                &mut |_| None,
-            )?
+            && let Some(reason) =
+                session.flush(&self.socket, self.remote, now, self.limits, &mut |_| None)?
         {
             self.end(reason);
         }

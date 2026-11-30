@@ -1,6 +1,6 @@
 //! Queue admission and fragment transmission state.
 
-use super::{Buffers, Pending, QueueStrategy, SendError, SendOutcome, Spec};
+use super::{Buffers, Pending, SendError, SendOutcome, Spec};
 use crate::{FRAGMENT_SIZE, RetryTiming};
 use std::time::{Duration, Instant};
 
@@ -15,48 +15,69 @@ pub(crate) enum Part {
     Acked,
 }
 
+pub(crate) enum Payload {
+    Owned(Box<[u8]>),
+    Shared(std::sync::Arc<[u8]>),
+}
+
+impl Payload {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
+/// Capacity shared with other channels or peers after applying their limits.
+pub(crate) struct SendBudget {
+    pub(crate) maximum: usize,
+    pub(crate) available: usize,
+}
+
 pub(crate) struct Outgoing {
     key: Option<u64>,
     pub(crate) id: Option<u64>,
-    pub(crate) payload: Box<[u8]>,
+    pub(crate) payload: Payload,
     pub(crate) parts: Vec<Part>,
 }
 
-pub(super) struct SendLimits {
-    pub(super) bytes: usize,
-    pub(super) slots: usize,
-    pub(super) message: usize,
-}
-
 impl Buffers {
-    pub(super) fn admit<P: QueueStrategy>(
+    pub(crate) fn admit<M: AsRef<[u8]>>(
         &mut self,
-        policy: &mut P,
         key: Option<u64>,
-        payload: Vec<u8>,
-        limits: SendLimits,
-        max: usize,
-        free: usize,
-    ) -> Result<SendOutcome, SendError> {
-        let bytes = payload.len();
-        if bytes > limits.bytes.min(limits.message).min(max) || limits.slots == 0 {
+        payload: M,
+        store: fn(M) -> Payload,
+        spec: &Spec,
+        budget: SendBudget,
+        replace_pending: impl FnOnce(&[Pending], Pending) -> Option<usize>,
+    ) -> Result<SendOutcome, SendError<M>> {
+        let limits = spec.limits;
+        let bytes = payload.as_ref().len();
+        if bytes
+            > limits
+                .send_bytes
+                .min(limits.max_message_bytes)
+                .min(budget.maximum)
+            || limits.send_slots == 0
+        {
             return Err(SendError::TooLarge(payload));
         }
 
         let descriptors = &mut self.descriptors;
         descriptors.clear();
-        if P::INSPECTS_PENDING {
+        if spec.inspects_pending {
             descriptors.extend(
                 self.out
                     .iter()
                     .filter(|entry| entry.id.is_none())
                     .map(|entry| Pending {
                         key: entry.key,
-                        bytes: entry.payload.len(),
+                        bytes: entry.payload.bytes().len(),
                     }),
             );
         }
-        let proposed = policy.replace(descriptors, Pending { key, bytes });
+        let proposed = replace_pending(descriptors, Pending { key, bytes });
         let replace = proposed.and_then(|index| {
             self.out
                 .iter()
@@ -65,14 +86,14 @@ impl Buffers {
                 .nth(index)
                 .map(|(index, _)| index)
         });
-        let released = replace.map_or(0, |index| self.out[index].payload.len());
+        let released = replace.map_or(0, |index| self.out[index].payload.bytes().len());
         if bytes
             > limits
-                .bytes
+                .send_bytes
                 .saturating_sub(self.send_bytes)
-                .min(free)
+                .min(budget.available)
                 .saturating_add(released)
-            || (replace.is_none() && self.out.len() >= limits.slots)
+            || (replace.is_none() && self.out.len() >= limits.send_slots)
         {
             return Err(SendError::Full(payload));
         }
@@ -81,7 +102,7 @@ impl Buffers {
             key,
             id: None,
             parts: vec![Part::Unsent; fragments(bytes)],
-            payload: payload.into_boxed_slice(),
+            payload: store(payload),
         };
         self.send_bytes = self.send_bytes - released + bytes;
         if let Some(index) = replace {
@@ -93,19 +114,21 @@ impl Buffers {
         }
     }
 
-    pub(crate) fn remove_finished(&mut self) {
+    pub(crate) fn remove_finished(&mut self) -> usize {
+        let before = self.send_bytes;
         self.out.retain(|entry| {
             let finished = entry.parts.iter().all(|part| matches!(part, Part::Acked));
             if finished {
-                self.send_bytes -= entry.payload.len();
+                self.send_bytes -= entry.payload.bytes().len();
             }
             !finished
         });
+        before - self.send_bytes
     }
 
     pub(crate) fn candidate(
         &self,
-        spec: Spec,
+        spec: &Spec,
         now: Instant,
         retry: &impl RetryTiming,
         inflight: usize,
@@ -115,7 +138,7 @@ impl Buffers {
         for (index, entry) in self.out.iter().enumerate() {
             if entry.id.is_none()
                 && spec.mode.reliable()
-                && self.next_send.saturating_sub(self.remote_base) >= spec.window()
+                && self.next_send.saturating_sub(self.remote_base) >= spec.window
             {
                 break;
             }

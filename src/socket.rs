@@ -5,19 +5,8 @@ use std::{
     net::{SocketAddr, ToSocketAddrs, UdpSocket},
 };
 
-// The extra byte distinguishes valid datagrams from a truncated read.
-pub(crate) const DEFAULT_BUFFER: usize = 1151;
-pub(crate) const DEFAULT_PACKET_LIMIT: usize = 128;
-
-pub(crate) fn validate_profile<const BUFFER: usize, const PACKETS: usize>() {
-    const {
-        assert!(
-            BUFFER >= DEFAULT_BUFFER && BUFFER <= 1473,
-            "UDP buffer must be 1151..=1473 bytes"
-        );
-        assert!(PACKETS > 0, "packets per tick must be positive");
-    }
-}
+// Largest supported UDP payload plus a byte for truncation detection.
+pub(crate) const SCRATCH_BYTES: usize = 1472 + 1;
 
 pub(crate) fn bind(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind(addr)?;

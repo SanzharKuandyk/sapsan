@@ -3,7 +3,10 @@
 mod receive;
 mod send;
 
-use crate::{AdaptiveRetry, ChannelSet, MAX_MESSAGE, RetryTiming, SendError, SendOutcome};
+use crate::{
+    AdaptiveRetry, ChannelSet, RetryTiming, SendError, SendOutcome,
+    channel::{Channels, Payload, SendBudget},
+};
 use send::Commit;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -66,7 +69,9 @@ pub enum Trace {
 
 /// Per-connection state for authenticated Sapsan application packets.
 pub struct Connection<C, R = AdaptiveRetry> {
-    channels: C,
+    policies: C,
+    channels: Channels,
+    queued_bytes: usize,
     retry: R,
     limits: Limits,
     prepared: Vec<Commit>,
@@ -83,37 +88,11 @@ pub struct Connection<C, R = AdaptiveRetry> {
 impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
     /// Checks the channel layout and constructs an empty connection.
     pub fn new(limits: Limits) -> io::Result<Self> {
-        if C::ids().len() > crate::layout::MAX_CHANNELS {
-            return Err(invalid_layout());
-        }
-        let channels = C::default();
-        let mut total = 0usize;
-        let mut ids = C::ids().iter().copied();
-        if let Some(first) = ids.next() {
-            let mut previous = first;
-            for id in ids {
-                if id <= previous {
-                    return Err(invalid_layout());
-                }
-                previous = id;
-            }
-        } else {
-            return Err(invalid_layout());
-        }
-        for &id in C::ids() {
-            let spec = channels.channel(id).ok_or_else(invalid_layout)?.spec();
-            if spec.message > MAX_MESSAGE || spec.window() == 0 {
-                return Err(invalid_layout());
-            }
-            total = total
-                .checked_add(spec.receive_bytes)
-                .ok_or_else(invalid_layout)?;
-        }
-        if total > limits.receive_bytes || limits.assembly_timeout.is_zero() {
-            return Err(invalid_layout());
-        }
+        Self::admission_settings(limits)?;
         Ok(Self {
-            channels,
+            policies: C::default(),
+            channels: Channels::new(C::LAYOUT),
+            queued_bytes: 0,
             retry: R::default(),
             limits,
             prepared: Vec::new(),
@@ -128,20 +107,26 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
         })
     }
 
+    /// Checks runtime budgets against the compiled layout and returns its admission bytes.
+    pub fn admission_settings(limits: Limits) -> io::Result<&'static [u8]> {
+        if C::LAYOUT.receive_bytes() > limits.receive_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "connection receive budget is smaller than its channel budgets",
+            ));
+        }
+        if limits.assembly_timeout.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "assembly timeout must be positive",
+            ));
+        }
+        Ok(C::LAYOUT.wire())
+    }
+
     /// Canonical wire settings used during admission.
     pub fn wire_settings(&self) -> Vec<u8> {
-        if let Some(settings) = C::static_wire_settings() {
-            return settings.to_vec();
-        }
-        let mut settings = vec![crate::layout::VERSION];
-        for &id in C::ids() {
-            let Some(channel) = self.channels.channel(id) else {
-                continue;
-            };
-            let spec = channel.spec();
-            settings.extend(spec.wire_fields(id));
-        }
-        settings
+        C::LAYOUT.wire().to_vec()
     }
 
     /// Sends a message with an optional replacement key and the available endpoint budget.
@@ -153,16 +138,61 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
         endpoint_max: usize,
         endpoint_free: usize,
     ) -> Result<SendOutcome, SendError> {
-        let queued = self.queued_bytes();
-        let Some(state) = self.channels.channel_mut(channel) else {
-            return Err(SendError::UnknownChannel(payload));
-        };
-        let result = state.admit(
+        self.enqueue(
+            channel,
             key,
             payload,
-            endpoint_max.min(self.limits.send_bytes),
-            endpoint_free.min(self.limits.send_bytes.saturating_sub(queued)),
+            endpoint_max,
+            endpoint_free,
+            |bytes| Payload::Owned(bytes.into_boxed_slice()),
+        )
+    }
+
+    /// Queues shared immutable bytes. Each recipient is charged its own full payload size.
+    pub fn send_shared(
+        &mut self,
+        channel: u8,
+        key: Option<u64>,
+        payload: std::sync::Arc<[u8]>,
+        endpoint_max: usize,
+        endpoint_free: usize,
+    ) -> Result<SendOutcome, SendError<std::sync::Arc<[u8]>>> {
+        self.enqueue(
+            channel,
+            key,
+            payload,
+            endpoint_max,
+            endpoint_free,
+            Payload::Shared,
+        )
+    }
+
+    fn enqueue<M: AsRef<[u8]>>(
+        &mut self,
+        channel: u8,
+        key: Option<u64>,
+        payload: M,
+        endpoint_max: usize,
+        endpoint_free: usize,
+        store: fn(M) -> Payload,
+    ) -> Result<SendOutcome, SendError<M>> {
+        let queued = self.queued_bytes();
+        let Some(state) = self.channels.get_mut(channel) else {
+            return Err(SendError::UnknownChannel(payload));
+        };
+        let before = state.buffers.send_bytes;
+        let result = state.buffers.admit(
+            key,
+            payload,
+            store,
+            state.spec,
+            SendBudget {
+                maximum: endpoint_max.min(self.limits.send_bytes),
+                available: endpoint_free.min(self.limits.send_bytes.saturating_sub(queued)),
+            },
+            |pending, incoming| self.policies.replace(channel, pending, incoming),
         );
+        self.queued_bytes = queued - before + state.buffers.send_bytes;
         self.record(Trace::Queue {
             channel,
             outcome: result.as_ref().ok().copied(),
@@ -173,18 +203,14 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
 
     /// Returns the bytes still owned by outgoing queues.
     pub fn queued_bytes(&self) -> usize {
-        C::ids()
-            .iter()
-            .filter_map(|&id| self.channels.channel(id))
-            .map(|channel| channel.buffers().send_bytes)
-            .sum()
+        self.queued_bytes
     }
 
     /// Takes a complete message from one channel.
     pub fn receive(&mut self, channel: u8) -> Option<Vec<u8>> {
-        let state = self.channels.channel_mut(channel)?;
-        let mode = state.spec().mode;
-        let value = state.buffers_mut().receive(mode)?;
+        let state = self.channels.get_mut(channel)?;
+        let mode = state.spec.mode;
+        let value = state.buffers.receive(mode)?;
         self.record(Trace::Delivered {
             channel,
             bytes: value.len(),
@@ -204,13 +230,11 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
             self.on_loss(now);
         }
         for &channel in C::ids() {
-            let Some(state) = self.channels.channel_mut(channel) else {
+            let Some(state) = self.channels.get_mut(channel) else {
                 continue;
             };
-            if !state.spec().mode.reliable() {
-                let count = state
-                    .buffers_mut()
-                    .expire(now, self.limits.assembly_timeout);
+            if !state.spec.mode.reliable() {
+                let count = state.buffers.expire(now, self.limits.assembly_timeout);
                 if count > 0 {
                     self.record(Trace::Expired { channel, count });
                 }
@@ -232,11 +256,4 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
         }
         self.trace.push_back(event);
     }
-}
-
-fn invalid_layout() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "invalid channel IDs or receive budget",
-    )
 }

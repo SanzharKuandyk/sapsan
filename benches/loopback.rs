@@ -7,7 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sapsan::{Certificate, Channel, Client, Limits, Server, ServerConfig, Trace, channels};
+use sapsan::{
+    Certificate, Channel, Client, Limits, PlayerId, Server, ServerConfig, Trace, channels,
+};
 
 struct CountingAllocator;
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -65,7 +67,8 @@ fn run(size: usize) -> Result<(), Box<dyn Error>> {
         connection: limits,
         ..ServerConfig::default()
     };
-    let mut server = Server::<Channels>::bind(("127.0.0.1", 0), identity, config, |_| true)?;
+    let mut server =
+        Server::<Channels>::bind(("127.0.0.1", 0), identity, config, |_| Some(PlayerId(1)))?;
     let mut now = Instant::now();
     let mut client = Client::<Channels>::connect(
         ("127.0.0.1", 0),

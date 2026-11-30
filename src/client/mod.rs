@@ -3,10 +3,11 @@
 mod driver;
 
 use crate::{
-    AdaptiveRetry, ChannelSet, ClientId, DeficitRoundRobin, DisconnectReason, Event, Fingerprint,
-    Limits, Message, ReadySend, RetryTiming, Scheduler, SendError, SendOutcome, Trace,
+    AdaptiveRetry, ChannelSet, ClientId, DeficitRoundRobin, DisconnectReason, EndpointProfile,
+    Event, Fingerprint, Limits, Message, ReadySend, RetryTiming, Scheduler, SendError, SendOutcome,
+    Trace,
     session::{MAX_CREDENTIAL, Session},
-    socket::{DEFAULT_BUFFER, DEFAULT_PACKET_LIMIT, bind, validate_profile},
+    socket::bind,
 };
 use sapsan_core::Connection;
 use std::{
@@ -17,15 +18,9 @@ use std::{
 };
 
 /// Caller-driven network client.
-/// The final two const parameters select the UDP scratch size (including the
-/// truncation-detection byte) and the packet limit for each polling pass.
-pub struct Client<
-    C,
-    S = DeficitRoundRobin,
-    R = AdaptiveRetry,
-    const UDP_BUFFER: usize = DEFAULT_BUFFER,
-    const PACKETS_PER_TICK: usize = DEFAULT_PACKET_LIMIT,
-> {
+/// The optional profile selects local polling and session settings.
+pub struct Client<C, P = crate::DefaultProfile, S = DeficitRoundRobin, R = AdaptiveRetry> {
+    profile: std::marker::PhantomData<fn() -> P>,
     socket: UdpSocket,
     remote: SocketAddr,
     session: Option<Session<C, R>>,
@@ -36,14 +31,7 @@ pub struct Client<
     events: VecDeque<Event>,
 }
 
-impl<
-    C: ChannelSet,
-    S: Scheduler,
-    R: RetryTiming,
-    const UDP_BUFFER: usize,
-    const PACKETS_PER_TICK: usize,
-> Client<C, S, R, UDP_BUFFER, PACKETS_PER_TICK>
-{
+impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming> Client<C, P, S, R> {
     /// Binds a local socket and starts connecting to the remote server.
     ///
     /// Provision the expected certificate pin through a trusted channel.
@@ -58,8 +46,8 @@ impl<
         limits: Limits,
         now: Instant,
     ) -> io::Result<Self> {
-        validate_profile::<UDP_BUFFER, PACKETS_PER_TICK>();
-        let wire = Connection::<C, R>::new(limits)?.wire_settings();
+        const { P::SETTINGS.validate() };
+        let wire = Connection::<C, R>::admission_settings(limits)?;
         if credential.len() > MAX_CREDENTIAL {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -68,9 +56,10 @@ impl<
         }
         let socket = bind(local)?;
         Ok(Self {
+            profile: std::marker::PhantomData,
             socket,
             remote,
-            session: Some(Session::client(UDP_BUFFER - 1, pin, wire, credential, now)?),
+            session: Some(Session::client(&P::SETTINGS, pin, wire, credential, now)?),
             limits,
             scheduler: S::default(),
             ready: Vec::new(),
@@ -137,13 +126,7 @@ impl<
     pub fn disconnect(&mut self, now: Instant) -> io::Result<()> {
         if let Some(state) = &mut self.session {
             state.close();
-            let _ = state.flush::<UDP_BUFFER>(
-                &self.socket,
-                self.remote,
-                now,
-                self.limits,
-                &mut |_| None,
-            )?;
+            let _ = state.flush(&self.socket, self.remote, now, self.limits, &mut |_| None)?;
         }
         self.end(DisconnectReason::Closed);
         Ok(())

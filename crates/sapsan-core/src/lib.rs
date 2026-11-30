@@ -7,16 +7,16 @@ mod layout;
 mod strategy;
 mod wire;
 
-#[doc(hidden)]
-pub use channel::ChannelDefinition;
 pub use channel::{
-    Channel, ChannelLimits, ChannelSet, ChannelState, Delivery, Pending, QueueStrategy,
-    ReliableOrdered, ReliableUnordered, ReplacePending, ReturnFull, SendError, SendOutcome,
-    Unreliable,
+    Channel, ChannelLimits, Delivery, Pending, QueueStrategy, ReliableOrdered, ReliableUnordered,
+    ReplacePending, ReturnFull, SendError, SendOutcome, Unreliable,
 };
+#[doc(hidden)]
+pub use channel::{ChannelDefinition, DeliveryMode};
 pub use connection::{Connection, Limits, Trace};
 #[doc(hidden)]
-pub use layout::{encode_layout, validate_layout};
+pub use layout::Spec;
+pub use layout::{ChannelSet, Layout};
 pub use strategy::{AdaptiveRetry, DeficitRoundRobin, ReadySend, RetryTiming, Scheduler};
 
 #[doc(hidden)]

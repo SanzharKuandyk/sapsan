@@ -54,20 +54,20 @@ pub enum SendOutcome {
 
 /// Returns ownership of the submitted payload on failure.
 #[derive(Debug, PartialEq, Eq)]
-pub enum SendError {
+pub enum SendError<M = Vec<u8>> {
     /// Capacity may become available later.
-    Full(Vec<u8>),
+    Full(M),
     /// The message could never fit under the current limits.
-    TooLarge(Vec<u8>),
+    TooLarge(M),
     /// There is no admitted connection for this send.
-    Disconnected(Vec<u8>),
+    Disconnected(M),
     /// The channel is absent from the configured layout.
-    UnknownChannel(Vec<u8>),
+    UnknownChannel(M),
 }
 
-impl SendError {
+impl<M> SendError<M> {
     /// Recovers the payload.
-    pub fn into_payload(self) -> Vec<u8> {
+    pub fn into_payload(self) -> M {
         match self {
             Self::Full(bytes)
             | Self::TooLarge(bytes)
@@ -77,7 +77,7 @@ impl SendError {
     }
 }
 
-impl fmt::Display for SendError {
+impl<M> fmt::Display for SendError<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Full(_) => "send capacity is temporarily exhausted",
@@ -88,4 +88,4 @@ impl fmt::Display for SendError {
     }
 }
 
-impl std::error::Error for SendError {}
+impl<M: fmt::Debug> std::error::Error for SendError<M> {}

@@ -40,6 +40,11 @@ pub(super) enum Commit {
 }
 
 impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
+    /// Whether a packet is waiting for its transport send confirmation.
+    pub fn has_prepared_packet(&self) -> bool {
+        !self.prepared.is_empty()
+    }
+
     /// Appends queued work that can use the next packet for this client.
     pub fn ready_sends(&self, client: u64, now: Instant, output: &mut Vec<ReadySend>) {
         if !self.prepared.is_empty() || self.next_send.is_some_and(|deadline| now < deadline) {
@@ -62,9 +67,9 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
     }
 
     fn frame(&self, channel: u8, now: Instant) -> Option<Frame> {
-        let state = self.channels.channel(channel)?;
-        let spec = state.spec();
-        let buffers = state.buffers();
+        let state = self.channels.get(channel)?;
+        let spec = state.spec;
+        let buffers = &state.buffers;
         if let Some((&id, &bits)) = buffers.acknowledgments.first_key_value() {
             return Some(Frame::Ack { id, bits });
         }
@@ -74,12 +79,13 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
         if let Some((index, part)) =
             buffers.candidate(spec, now, &self.retry, self.inflight, self.window)
         {
-            let size = (buffers.out[index].payload.len() - part * FRAGMENT_SIZE).min(FRAGMENT_SIZE);
+            let size = (buffers.out[index].payload.bytes().len() - part * FRAGMENT_SIZE)
+                .min(FRAGMENT_SIZE);
             return Some(Frame::Data { index, part, size });
         }
         if spec.mode.reliable()
             && buffers.out.iter().any(|entry| entry.id.is_none())
-            && buffers.next_send.saturating_sub(buffers.remote_base) >= spec.window()
+            && buffers.next_send.saturating_sub(buffers.remote_base) >= spec.window
             && buffers.next_probe.is_none_or(|deadline| now >= deadline)
         {
             return Some(Frame::Probe);
@@ -106,10 +112,10 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
             if frame.size() > PACKET_SIZE - output.len() {
                 continue;
             }
-            let Some(state) = self.channels.channel_mut(channel) else {
+            let Some(state) = self.channels.get_mut(channel) else {
                 continue;
             };
-            let buffers = state.buffers_mut();
+            let buffers = &mut state.buffers;
             let commit = match frame {
                 Frame::Data { index, part, size } => {
                     let entry = &mut buffers.out[index];
@@ -136,8 +142,8 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
                         channel,
                         id,
                         part,
-                        entry.payload.len(),
-                        &entry.payload[offset..offset + size],
+                        entry.payload.bytes().len(),
+                        &entry.payload.bytes()[offset..offset + size],
                     );
                     Commit::Data { channel, id, part }
                 }
@@ -188,11 +194,11 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
             | Commit::Credit { channel, .. }
             | Commit::Probe { channel } => channel,
         };
-        let Some(state) = self.channels.channel_mut(channel) else {
+        let Some(state) = self.channels.get_mut(channel) else {
             return;
         };
-        let reliable = state.spec().mode.reliable();
-        let buffers = state.buffers_mut();
+        let reliable = state.spec.mode.reliable();
+        let buffers = &mut state.buffers;
         match commit {
             Commit::Data { id, part, .. } => {
                 let Some(entry) = buffers.out.iter_mut().find(|entry| entry.id == Some(id)) else {
@@ -229,7 +235,7 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
                     _ => Part::Acked,
                 };
                 if !reliable {
-                    buffers.remove_finished();
+                    self.queued_bytes -= buffers.remove_finished();
                 }
                 self.record(Trace::Sent {
                     channel,

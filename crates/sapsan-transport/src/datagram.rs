@@ -1,22 +1,14 @@
 //! Ciphertext waiting to be handed to the network.
 
-enum Storage<'transport, 'buffer> {
-    Fresh {
-        bytes: &'buffer [u8],
-        pending: &'transport mut Vec<u8>,
-    },
-    Retained(&'transport mut Vec<u8>),
-}
-
 /// A protected datagram awaiting transmission.
 ///
 /// Confirm transmission with [`sent`](Self::sent) after the network accepts
 /// the complete datagram. Dropping it preserves the ciphertext for the next
 /// poll, including after a nonblocking socket returns `WouldBlock`.
 pub struct Datagram<'transport, 'buffer> {
-    storage: Storage<'transport, 'buffer>,
+    fresh: Option<&'buffer [u8]>,
+    pending: &'transport mut Vec<u8>,
     sent_bytes: &'transport mut usize,
-    confirmed: bool,
 }
 
 impl<'transport, 'buffer> Datagram<'transport, 'buffer> {
@@ -26,9 +18,9 @@ impl<'transport, 'buffer> Datagram<'transport, 'buffer> {
         sent_bytes: &'transport mut usize,
     ) -> Self {
         Self {
-            storage: Storage::Fresh { bytes, pending },
+            fresh: Some(bytes),
+            pending,
             sent_bytes,
-            confirmed: false,
         }
     }
 
@@ -37,36 +29,29 @@ impl<'transport, 'buffer> Datagram<'transport, 'buffer> {
         sent_bytes: &'transport mut usize,
     ) -> Self {
         Self {
-            storage: Storage::Retained(pending),
+            fresh: None,
+            pending,
             sent_bytes,
-            confirmed: false,
         }
     }
 
     /// Bytes of the complete encrypted datagram.
     pub fn bytes(&self) -> &[u8] {
-        match &self.storage {
-            Storage::Fresh { bytes, .. } => bytes,
-            Storage::Retained(bytes) => bytes,
-        }
+        self.fresh.unwrap_or(self.pending)
     }
 
     /// Confirms that the network accepted the complete datagram.
     pub fn sent(mut self) {
         *self.sent_bytes = self.sent_bytes.saturating_add(self.bytes().len());
-        if let Storage::Retained(pending) = &mut self.storage {
-            pending.clear();
-        }
-        self.confirmed = true;
+        self.fresh = None;
+        self.pending.clear();
     }
 }
 
 impl Drop for Datagram<'_, '_> {
     fn drop(&mut self) {
-        if !self.confirmed
-            && let Storage::Fresh { bytes, pending } = &mut self.storage
-        {
-            pending.extend_from_slice(bytes);
+        if let Some(bytes) = self.fresh {
+            self.pending.extend_from_slice(bytes);
         }
     }
 }

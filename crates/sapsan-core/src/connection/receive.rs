@@ -24,12 +24,9 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
                     total,
                     payload,
                 } => {
-                    if let Some(state) = self.channels.channel_mut(channel) {
-                        let spec = state.spec();
-                        if state
-                            .buffers_mut()
-                            .accept(spec, id, part, total, payload, now)
-                        {
+                    if let Some(state) = self.channels.get_mut(channel) {
+                        let spec = state.spec;
+                        if state.buffers.accept(spec, id, part, total, payload, now) {
                             self.record(Trace::Received {
                                 channel,
                                 message: id,
@@ -46,10 +43,10 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
                 } => self.ack(channel, id, bits, base, now),
                 Frame::Credit { channel, base } => self.ack(channel, u64::MAX, 0, base, now),
                 Frame::Probe { channel } => {
-                    if let Some(state) = self.channels.channel_mut(channel)
-                        && state.spec().mode.reliable()
+                    if let Some(state) = self.channels.get_mut(channel)
+                        && state.spec.mode.reliable()
                     {
-                        state.buffers_mut().credit = true;
+                        state.buffers.credit = true;
                     }
                 }
             }
@@ -57,10 +54,10 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
     }
 
     fn ack(&mut self, channel: u8, id: u64, bits: u64, base: u64, now: Instant) {
-        let Some(state) = self.channels.channel_mut(channel) else {
+        let Some(state) = self.channels.get_mut(channel) else {
             return;
         };
-        if !state.spec().mode.reliable() {
+        if !state.spec.mode.reliable() {
             let mut acknowledged = bits;
             let mut advanced = false;
             while acknowledged != 0 {
@@ -80,7 +77,7 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
             }
             return;
         }
-        let buffers = state.buffers_mut();
+        let buffers = &mut state.buffers;
         if base > buffers.next_send {
             return;
         }
@@ -106,7 +103,7 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
             }
         }
         if advanced {
-            buffers.remove_finished();
+            self.queued_bytes -= buffers.remove_finished();
             self.window = (self.window + 1).min(64);
         }
     }

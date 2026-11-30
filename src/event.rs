@@ -1,16 +1,36 @@
 //! Endpoint lifecycle events.
 
-/// The server-assigned identifier for one admitted client.
+/// Server-assigned ID for one connection. Reconnecting gives a client a fresh ID.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClientId(pub(crate) u64);
 
-/// A change in the admission or connection state.
+/// Player identity assigned by the game during admission.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PlayerId(pub u64);
+
+/// A connection change observed by the client.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Event {
     /// The client completed admission.
     Connected(ClientId),
     /// The connection ended. An unsuccessful client attempt has no ID.
     Disconnected(Option<ClientId>, DisconnectReason),
+}
+
+/// A connection change observed by the server after admission.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ServerEvent<Identity = PlayerId> {
+    /// The game admitted this player on a new connection.
+    Connected {
+        client_id: ClientId,
+        player_id: Identity,
+    },
+    /// This player's connection ended.
+    Disconnected {
+        client_id: ClientId,
+        player_id: Identity,
+        reason: DisconnectReason,
+    },
 }
 
 /// Why a connection closed or failed to open.
@@ -28,4 +48,16 @@ pub enum DisconnectReason {
     Closed,
     /// The protected transport reported a terminal error.
     Transport,
+}
+
+use sapsan_transport::TransportError;
+
+impl From<TransportError> for DisconnectReason {
+    fn from(error: TransportError) -> Self {
+        match error {
+            TransportError::Certificate => Self::Certificate,
+            TransportError::Closed => Self::Closed,
+            TransportError::NotReady | TransportError::Protocol => Self::Transport,
+        }
+    }
 }

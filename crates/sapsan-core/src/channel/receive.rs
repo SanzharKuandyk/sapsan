@@ -19,7 +19,7 @@ impl Assembly {
 impl Buffers {
     pub(crate) fn accept(
         &mut self,
-        spec: Spec,
+        spec: &Spec,
         id: u64,
         part: usize,
         total: usize,
@@ -28,7 +28,7 @@ impl Buffers {
     ) -> bool {
         let reliable = spec.mode.reliable();
         if id == u64::MAX
-            || total > spec.message.min(MAX_MESSAGE)
+            || total > spec.limits.max_message_bytes.min(MAX_MESSAGE)
             || part >= fragments(total)
             || data.len() != (total - part * FRAGMENT_SIZE).min(FRAGMENT_SIZE)
         {
@@ -38,7 +38,7 @@ impl Buffers {
             self.credit = true;
             return true;
         }
-        if (reliable && id - self.base >= spec.window())
+        if (reliable && id - self.base >= spec.window)
             || (!reliable && id < self.newest.saturating_sub(255))
         {
             return false;
@@ -49,8 +49,8 @@ impl Buffers {
         }
 
         if !self.incoming.contains_key(&id)
-            && (self.incoming.len() >= spec.receive_slots
-                || total > spec.receive_bytes.saturating_sub(self.receive_bytes))
+            && (self.incoming.len() >= spec.limits.receive_slots
+                || total > spec.limits.receive_bytes.saturating_sub(self.receive_bytes))
         {
             return false;
         }

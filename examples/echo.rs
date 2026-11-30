@@ -6,12 +6,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sapsan::{Certificate, Channel, Client, Event, Limits, Server, ServerConfig, channels};
+use sapsan::{
+    Certificate, Client, Event, Limits, PlayerId, ReliableOrdered, Server, ServerConfig, channels,
+};
 
 channels! {
     struct EchoChannels {
-        requests: REQUESTS = 0 => Channel,
-        replies: REPLIES = 1 => Channel,
+        REQUESTS = 0 => ReliableOrdered {},
+        REPLIES = 1 => ReliableOrdered {},
     }
 }
 
@@ -27,7 +29,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("127.0.0.1", 0),
         identity,
         ServerConfig::default(),
-        |credential| credential == b"echo",
+        |credential| (credential == b"echo").then_some(PlayerId(1)),
     )?;
     let start = Instant::now();
     let mut client = Client::<EchoChannels>::connect(
@@ -41,8 +43,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     while start.elapsed() < Duration::from_secs(5) {
         let now = Instant::now();
-        client.tick(now)?;
-        server.tick(now)?;
+        client.poll(now)?;
+        server.poll(now)?;
 
         while let Some(event) = client.next_event() {
             match event {
@@ -58,6 +60,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         if let Some((id, request)) = server.receive(EchoChannels::REQUESTS) {
             server.send(id, EchoChannels::REPLIES, request)?;
         }
+        client.flush(now)?;
+        server.flush(now)?;
         if let Some(reply) = client.receive(EchoChannels::REPLIES) {
             println!("{}", String::from_utf8(reply)?);
             return Ok(());

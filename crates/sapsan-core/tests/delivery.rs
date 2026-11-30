@@ -41,6 +41,32 @@ fn new_link() -> Link {
     .unwrap()
 }
 
+#[test]
+fn named_and_typed_layouts_keep_the_version_one_wire_format() {
+    channels! {
+        struct Named {
+            DATA = 7 => ReliableOrdered { max_message_bytes: 4000, receive_slots: 5, receive_bytes: 8000 },
+            SIGNAL = 200 => Unreliable {},
+        }
+    }
+    channels! {
+        struct Typed {
+            data: DATA = 7 => Channel<ReliableOrdered, ReturnFull, 64, 65536, 4000, 5, 8000>,
+            signal: SIGNAL = 200 => Channel<Unreliable>,
+        }
+    }
+    let expected = [1, 7, 1, 0x0f, 0xa0, 0, 2, 200, 3, 0x03, 0xe8, 0, 16];
+    let limits = Limits::default();
+    assert_eq!(
+        Connection::<Named>::admission_settings(limits).unwrap(),
+        expected
+    );
+    assert_eq!(
+        Connection::<Typed>::admission_settings(limits).unwrap(),
+        expected
+    );
+}
+
 fn send(link: &mut Link, channel: u8, message: Vec<u8>) -> Result<SendOutcome, SendError> {
     link.send(channel, None, message, 65536, 65536)
 }

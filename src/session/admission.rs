@@ -3,14 +3,13 @@
 use super::{Admitted, Session};
 use crate::{ClientId, DisconnectReason};
 use sapsan_core::{ChannelSet, Connection, Limits, PACKET_SIZE, RetryTiming};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub(crate) const MAX_CREDENTIAL: usize = 256;
 const JOIN: u8 = 1;
 const ACCEPT: u8 = 2;
 const REJECT: u8 = 3;
 const HEARTBEAT: u8 = 4;
-const RETRY: Duration = Duration::from_millis(250);
 const INCOMPATIBLE_LAYOUT: u64 = 1;
 
 pub(super) enum Reply {
@@ -34,14 +33,14 @@ impl Reply {
 
 pub(super) enum Role {
     Client { join: Vec<u8> },
-    Server { wire: Vec<u8> },
+    Server { wire: &'static [u8] },
 }
 
 impl Role {
-    pub(super) fn client(wire: Vec<u8>, credential: &[u8]) -> Self {
+    pub(super) fn client(wire: &[u8], credential: &[u8]) -> Self {
         let mut join = vec![JOIN];
         join.extend((wire.len() as u16).to_be_bytes());
-        join.extend(wire);
+        join.extend_from_slice(wire);
         join.extend_from_slice(credential);
         Self::Client { join }
     }
@@ -73,7 +72,7 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
                 else {
                     return Ok(());
                 };
-                if settings != wire {
+                if settings != *wire {
                     self.response = Some(Reply::Incompatible);
                 } else if credential.len() <= MAX_CREDENTIAL {
                     if let Some(id) = admit(credential) {
@@ -118,23 +117,25 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
     }
 
     pub(crate) fn control(&mut self, now: Instant) -> Result<(), DisconnectReason> {
-        if !self.protection.can_send() || self.packet_waiting_for_socket {
+        if !self.protection.can_send()
+            || self.messages().is_some_and(Connection::has_prepared_packet)
+        {
             return Ok(());
         }
         if let Some(reply) = self.response.take() {
-            return self.protection.queue(&reply.encode());
+            return self.protection.send(&reply.encode()).map_err(Into::into);
         }
-        if now >= self.next_control {
+        if self.next_control.is_some_and(|at| now >= at) {
             if let Role::Client { join, .. } = &self.role
                 && self.admitted.is_none()
             {
-                self.protection.queue(join)?;
-                self.next_control = now + RETRY;
+                self.protection.send(join)?;
+                self.next_control = now.checked_add(self.settings.join_interval);
                 return Ok(());
             }
             if self.admitted.is_some() {
-                self.protection.queue(&[HEARTBEAT])?;
-                self.next_control = now + Duration::from_secs(1);
+                self.protection.send(&[HEARTBEAT])?;
+                self.next_control = now.checked_add(self.settings.heartbeat_interval);
             }
         }
         Ok(())

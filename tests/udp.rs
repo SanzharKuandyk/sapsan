@@ -4,18 +4,15 @@ use std::{
 };
 
 use sapsan::{
-    AdaptiveRetry, Certificate, Channel, Client, DeficitRoundRobin, DisconnectReason, Event,
-    Fingerprint, Limits, ReliableOrdered, ReplacePending, ReturnFull, SendError, SendOutcome,
-    Server, ServerConfig, Trace, Unreliable, channels,
+    Certificate, Channel, Client, DisconnectReason, EndpointProfile, EndpointSettings, Event,
+    Fingerprint, Limits, PlayerId, ReliableOrdered, ReplacePending, SendError, SendOutcome, Server,
+    ServerConfig, ServerEvent, Trace, Unreliable, channels,
 };
-
-type Reliable = Channel<ReliableOrdered, ReturnFull, 2, 8000, 4000>;
-type Replaceable = Channel<Unreliable, ReplacePending, 1, 32, 64>;
 
 channels! {
     struct Layout {
-        reliable: RELIABLE = 1 => Reliable,
-        replaceable: REPLACEABLE = 2 => Replaceable,
+        RELIABLE = 1 => ReliableOrdered { send_slots: 2, send_bytes: 8000, max_message_bytes: 4000 },
+        REPLACEABLE = 2 => Unreliable(ReplacePending) { send_slots: 1, send_bytes: 32, max_message_bytes: 64 },
     }
 }
 channels! {
@@ -37,16 +34,54 @@ fn advance(now: &mut Instant) {
 }
 
 #[test]
+fn profile_controls_the_admission_deadline() {
+    struct ShortAdmission;
+    impl EndpointProfile for ShortAdmission {
+        const SETTINGS: EndpointSettings = EndpointSettings {
+            admission_timeout: Duration::from_millis(40),
+            ..EndpointSettings::DEFAULT
+        };
+    }
+
+    let silent_peer = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let start = Instant::now();
+    let mut client = Client::<Layout, ShortAdmission>::connect(
+        ("127.0.0.1", 0),
+        silent_peer.local_addr().unwrap(),
+        certificate().fingerprint(),
+        &[],
+        Limits::default(),
+        start,
+    )
+    .unwrap();
+    client.tick(start + Duration::from_millis(39)).unwrap();
+    assert_eq!(client.next_event(), None);
+    client.tick(start + Duration::from_millis(40)).unwrap();
+    assert_eq!(
+        client.next_event(),
+        Some(Event::Disconnected(None, DisconnectReason::Timeout))
+    );
+}
+
+#[test]
 fn encrypted_messages_and_queue_pressure() {
-    type ConfiguredServer = Server<Layout, DeficitRoundRobin, AdaptiveRetry, 1281, 2>;
-    type ConfiguredClient = Client<Layout, DeficitRoundRobin, AdaptiveRetry, 1281, 2>;
+    struct Loopback;
+    impl EndpointProfile for Loopback {
+        const SETTINGS: EndpointSettings = EndpointSettings {
+            max_datagram_bytes: 1280,
+            packets_per_pass: 2,
+            ..EndpointSettings::DEFAULT
+        };
+    }
+    type ConfiguredServer = Server<Layout, Loopback>;
+    type ConfiguredClient = Client<Layout, Loopback>;
     let identity = certificate();
     let pin = identity.fingerprint();
     let mut server = ConfiguredServer::bind(
         ("127.0.0.1", 0),
         identity,
         ServerConfig::default(),
-        |credential| credential == b"accepted",
+        |credential| (credential == b"accepted").then_some(PlayerId(42)),
     )
     .unwrap();
     let mut now = Instant::now();
@@ -70,7 +105,14 @@ fn encrypted_messages_and_queue_pressure() {
     let id = client
         .id()
         .unwrap_or_else(|| panic!("client event: {:?}", client.next_event()));
-    assert_eq!(server.next_event(), Some(Event::Connected(id)));
+    assert_eq!(
+        server.next_event(),
+        Some(ServerEvent::Connected {
+            client_id: id,
+            player_id: PlayerId(42)
+        })
+    );
+    assert_eq!(server.player_id(id), Some(PlayerId(42)));
     assert_eq!(client.next_event(), Some(Event::Connected(id)));
 
     assert_eq!(
@@ -122,12 +164,73 @@ fn encrypted_messages_and_queue_pressure() {
     server.tick(now).unwrap();
     assert_eq!(
         server.next_event(),
-        Some(Event::Disconnected(Some(id), DisconnectReason::Closed))
+        Some(ServerEvent::Disconnected {
+            client_id: id,
+            player_id: PlayerId(42),
+            reason: DisconnectReason::Closed
+        })
     );
+    assert_eq!(server.player_id(id), None);
     assert_eq!(
         client.send(Layout::RELIABLE, vec![1]),
         Err(SendError::Disconnected(vec![1]))
     );
+}
+
+#[test]
+fn reconnecting_keeps_the_player_id_and_assigns_a_fresh_connection() {
+    let identity = certificate();
+    let pin = identity.fingerprint();
+    let player_id = PlayerId(270);
+    let mut server = Server::<Layout>::bind(
+        ("127.0.0.1", 0),
+        identity,
+        ServerConfig::default(),
+        move |credential| (credential == b"returning").then_some(player_id),
+    )
+    .unwrap();
+    let mut now = Instant::now();
+    let mut connect_once = || {
+        let mut client = Client::<Layout>::connect(
+            ("127.0.0.1", 0),
+            server.local_addr().unwrap(),
+            pin,
+            b"returning",
+            Limits::default(),
+            now,
+        )
+        .unwrap();
+        for _ in 0..300 {
+            client.tick(now).unwrap();
+            server.tick(now).unwrap();
+            advance(&mut now);
+            if client.id().is_some() {
+                break;
+            }
+        }
+        let id = client.id().expect("returning player should be admitted");
+        assert_eq!(
+            server.next_event(),
+            Some(ServerEvent::Connected {
+                client_id: id,
+                player_id
+            })
+        );
+        server.disconnect(id, now).unwrap();
+        assert_eq!(
+            server.next_event(),
+            Some(ServerEvent::Disconnected {
+                client_id: id,
+                player_id,
+                reason: DisconnectReason::Closed,
+            })
+        );
+        assert_eq!(server.next_event(), None);
+        id
+    };
+    let original = connect_once();
+    let reconnected = connect_once();
+    assert_ne!(original, reconnected);
 }
 
 fn assert_connection_failure<C: sapsan::ChannelSet>(
@@ -140,7 +243,7 @@ fn assert_connection_failure<C: sapsan::ChannelSet>(
         ("127.0.0.1", 0),
         certificate(),
         ServerConfig::default(),
-        |candidate| candidate == b"accepted",
+        |candidate| (candidate == b"accepted").then_some(PlayerId(42)),
     )
     .unwrap();
     let mut client = Client::<C>::connect(
@@ -205,7 +308,8 @@ fn tampered_and_replayed_records_do_not_reach_channels() {
         },
         ..ServerConfig::default()
     };
-    let mut server = Server::<Layout>::bind(("127.0.0.1", 0), identity, config, |_| true).unwrap();
+    let mut server =
+        Server::<Layout>::bind(("127.0.0.1", 0), identity, config, |_| Some(PlayerId(1))).unwrap();
     let target = server.local_addr().unwrap();
     let proxy = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     proxy.set_nonblocking(true).unwrap();
@@ -274,7 +378,8 @@ fn healthy_client_makes_progress_during_an_ack_stall() {
         send_bytes: 4096,
         ..ServerConfig::default()
     };
-    let mut server = Server::<Layout>::bind(("127.0.0.1", 0), identity, config, |_| true).unwrap();
+    let mut server =
+        Server::<Layout>::bind(("127.0.0.1", 0), identity, config, |_| Some(PlayerId(1))).unwrap();
     let target = server.local_addr().unwrap();
     let mut now = Instant::now();
     let mut stalled =
@@ -316,4 +421,85 @@ fn healthy_client_makes_progress_during_an_ack_stall() {
             .any(|trace| matches!(trace, Trace::Sent { retry: true, .. }))
     );
     assert_eq!(stalled.receive(Layout::RELIABLE), None);
+}
+
+#[test]
+fn split_loop_routes_by_peer_and_releases_shared_send_budget() {
+    use std::sync::Arc;
+
+    let identity = certificate();
+    let pin = identity.fingerprint();
+    let config = ServerConfig {
+        send_bytes: 32,
+        ..ServerConfig::default()
+    };
+    let mut server = Server::<Layout>::bind(("127.0.0.1", 0), identity, config, |bytes| {
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    })
+    .unwrap();
+    let address = server.local_addr().unwrap();
+    let mut now = Instant::now();
+    let connect = |name: &[u8]| {
+        Client::<Layout>::connect(("127.0.0.1", 0), address, pin, name, Limits::default(), now)
+            .unwrap()
+    };
+    let mut first = connect(b"first");
+    let mut second = connect(b"second");
+    for _ in 0..300 {
+        first.tick(now).unwrap();
+        second.tick(now).unwrap();
+        server.tick(now).unwrap();
+        advance(&mut now);
+        if first.id().is_some() && second.id().is_some() {
+            break;
+        }
+    }
+    let first_id = first.id().unwrap();
+    let second_id = second.id().unwrap();
+    assert_eq!(server.connected_clients().len(), 2);
+    assert_eq!(server.player_id(second_id).as_deref(), Some("second"));
+
+    let shared: Arc<[u8]> = Arc::from([77; 16]);
+    for id in [first_id, second_id] {
+        server
+            .send_shared(id, Layout::RELIABLE, None, shared.clone())
+            .unwrap();
+    }
+    assert_eq!(Arc::strong_count(&shared), 3);
+    let rejected = server
+        .send_shared(second_id, Layout::RELIABLE, None, shared.clone())
+        .unwrap_err();
+    assert!(matches!(rejected, SendError::Full(_)));
+    assert!(Arc::ptr_eq(&rejected.into_payload(), &shared));
+
+    // Removing a recipient releases only that recipient's share of the budget.
+    server.disconnect(first_id, now).unwrap();
+    assert_eq!(Arc::strong_count(&shared), 2);
+    server
+        .send_shared(second_id, Layout::RELIABLE, None, shared.clone())
+        .unwrap();
+    second.send(Layout::RELIABLE, vec![11]).unwrap();
+    let mut received = Vec::new();
+    let mut request = None;
+    for _ in 0..150 {
+        second.poll(now).unwrap();
+        server.poll(now).unwrap();
+        assert_eq!(server.receive_from(first_id, Layout::RELIABLE), None);
+        request = request.or_else(|| server.receive_from(second_id, Layout::RELIABLE));
+        while let Some(message) = second.receive(Layout::RELIABLE) {
+            received.push(message);
+        }
+        second.flush(now).unwrap();
+        server.flush(now).unwrap();
+        advance(&mut now);
+        if request.is_some() && received.len() == 2 && Arc::strong_count(&shared) == 1 {
+            break;
+        }
+    }
+    assert_eq!(request, Some(vec![11]));
+    assert_eq!(received, [shared.to_vec(), shared.to_vec()]);
+    assert_eq!(Arc::strong_count(&shared), 1);
+    server
+        .send(second_id, Layout::RELIABLE, vec![8; 32])
+        .unwrap();
 }

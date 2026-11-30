@@ -185,6 +185,11 @@ impl Transport {
         !self.pending.is_empty()
     }
 
+    /// Whether the established session can accept fresh plaintext this pass.
+    pub fn can_send(&self) -> bool {
+        self.ready() && !self.blocked()
+    }
+
     /// Queues plaintext for protection on an established session.
     ///
     /// # Errors

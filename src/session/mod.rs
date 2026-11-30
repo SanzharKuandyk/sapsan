@@ -7,18 +7,15 @@ use sapsan_core::{ChannelSet, Connection, Limits, ReadySend, RetryTiming};
 use std::{
     io,
     net::{SocketAddr, UdpSocket},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-use crate::{ClientId, DisconnectReason, Fingerprint};
+use crate::{ClientId, DisconnectReason, EndpointSettings, Fingerprint};
 
 pub(crate) use admission::MAX_CREDENTIAL;
 use admission::{Reply, Role};
 pub(crate) use protection::ServerProtection;
-use protection::{Output, ProtectedConnection};
-
-const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
-const IDLE: Duration = Duration::from_secs(15);
+use sapsan_transport::{Poll, Transport, TransportConfig};
 
 struct Admitted<C, R> {
     id: ClientId,
@@ -26,43 +23,58 @@ struct Admitted<C, R> {
 }
 
 pub(crate) struct Session<C, R> {
-    protection: ProtectedConnection,
+    protection: Transport,
+    settings: &'static EndpointSettings,
     role: Role,
-    packet_waiting_for_socket: bool,
     response: Option<Reply>,
-    deadline: Instant,
-    next_control: Instant,
+    started: Instant,
+    next_control: Option<Instant>,
     last_activity: Instant,
     admitted: Option<Admitted<C, R>>,
 }
 
 impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
-    pub(crate) fn server(protection: &ServerProtection, wire: Vec<u8>, now: Instant) -> Self {
-        Self::new(protection.start(now), Role::Server { wire }, now)
+    pub(crate) fn server(
+        protection: &ServerProtection,
+        wire: &'static [u8],
+        settings: &'static EndpointSettings,
+        now: Instant,
+    ) -> Self {
+        Self::new(protection.start(now), Role::Server { wire }, settings, now)
     }
 
     pub(crate) fn client(
-        max_datagram: usize,
+        settings: &'static EndpointSettings,
         pin: Fingerprint,
-        wire: Vec<u8>,
+        wire: &[u8],
         credential: &[u8],
         now: Instant,
     ) -> io::Result<Self> {
         Ok(Self::new(
-            ProtectedConnection::connect(pin, max_datagram, now)?,
+            Transport::client(
+                &TransportConfig::new(settings.max_datagram_bytes)?,
+                pin,
+                now,
+            )?,
             Role::client(wire, credential),
+            settings,
             now,
         ))
     }
 
-    fn new(protection: ProtectedConnection, role: Role, now: Instant) -> Self {
+    fn new(
+        protection: Transport,
+        role: Role,
+        settings: &'static EndpointSettings,
+        now: Instant,
+    ) -> Self {
         Self {
             protection,
+            settings,
             role,
-            packet_waiting_for_socket: false,
             response: None,
-            deadline: now + ADMISSION_TIMEOUT,
-            next_control: now,
+            started: now,
+            next_control: Some(now),
             last_activity: now,
             admitted: None,
         }
@@ -76,19 +88,23 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
         self.admitted.as_ref().map(|client| &client.messages)
     }
 
+    pub(crate) fn queued_bytes(&self) -> usize {
+        self.messages().map_or(0, Connection::queued_bytes)
+    }
+
     pub(crate) fn messages_mut(&mut self) -> Option<&mut Connection<C, R>> {
         self.admitted.as_mut().map(|client| &mut client.messages)
     }
 
     pub(crate) fn receive_datagram(&mut self, packet: &[u8]) -> Result<(), DisconnectReason> {
-        self.protection.receive(packet)
+        self.protection.input(packet).map_err(Into::into)
     }
 
     pub(crate) fn advance_time(&mut self, now: Instant) -> Result<(), DisconnectReason> {
         let expired = if self.admitted.is_some() {
-            now.saturating_duration_since(self.last_activity) >= IDLE
+            now.saturating_duration_since(self.last_activity) >= self.settings.idle_timeout
         } else {
-            now >= self.deadline
+            now.saturating_duration_since(self.started) >= self.settings.admission_timeout
         };
         if expired {
             return Err(DisconnectReason::Timeout);
@@ -96,10 +112,10 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
         if let Some(messages) = self.messages_mut() {
             messages.expire(now);
         }
-        self.protection.tick(now)
+        self.protection.advance(now).map_err(Into::into)
     }
 
-    pub(crate) fn flush<const BUFFER: usize>(
+    pub(crate) fn flush(
         &mut self,
         socket: &UdpSocket,
         address: SocketAddr,
@@ -107,22 +123,28 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
         limits: Limits,
         admit: &mut impl FnMut(&[u8]) -> Option<ClientId>,
     ) -> io::Result<Option<DisconnectReason>> {
-        let mut output = [0; BUFFER];
+        let mut scratch = [0; crate::socket::SCRATCH_BYTES];
+        let output = &mut scratch[..=self.settings.max_datagram_bytes];
         for _ in 0..64 {
-            let plaintext = match self.protection.flush_next(socket, address, &mut output)? {
-                Output::Progress => continue,
-                Output::Plaintext(bytes) => bytes,
-                Output::Flushed => {
-                    if self.packet_waiting_for_socket {
-                        if let Some(messages) = self.messages_mut() {
-                            messages.sent(now);
-                        }
-                        self.packet_waiting_for_socket = false;
+            let plaintext = match self.protection.poll(output) {
+                Poll::Datagram(datagram) => {
+                    if !crate::socket::send_datagram(socket, address, datagram.bytes())? {
+                        break;
+                    }
+                    datagram.sent();
+                    continue;
+                }
+                Poll::Plaintext(bytes) => bytes,
+                Poll::Progress => continue,
+                Poll::Idle(_) => {
+                    if let Some(admitted) = &mut self.admitted {
+                        admitted.messages.sent(now);
                     }
                     break;
                 }
-                Output::Blocked => break,
-                Output::Closed(reason) => return Ok(Some(reason)),
+                Poll::AmplificationLimited => break,
+                Poll::Closed(error) => return Ok(Some(error.into())),
+                Poll::BufferTooSmall { .. } => return Ok(Some(DisconnectReason::Transport)),
             };
             if let Err(reason) = self.application(plaintext, now, limits, admit) {
                 return Ok(Some(reason));
@@ -133,7 +155,6 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
 
     pub(crate) fn ready_sends(&self, client: u64, now: Instant, ready: &mut Vec<ReadySend>) {
         if self.protection.can_send()
-            && !self.packet_waiting_for_socket
             && self.response.is_none()
             && let Some(messages) = self.messages()
         {
@@ -153,8 +174,7 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
         {
             return Ok(false);
         }
-        self.protection.queue(packet)?;
-        self.packet_waiting_for_socket = true;
+        self.protection.send(packet)?;
         Ok(true)
     }
 

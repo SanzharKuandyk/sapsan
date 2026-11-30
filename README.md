@@ -17,7 +17,49 @@ For your own server, pass an ECDSA certificate and its matching PKCS#8 private
 key to `Certificate::from_der`. Use binary DER for both. Keep the key on the
 server and provision the certificate fingerprint to clients over a trusted
 channel. The server's admission callback checks the client's application
-credential after the protected connection is established.
+credential after the protected connection is established. Return
+`Some(PlayerId(account_id))` to admit the player or `None` to reject the join.
+
+The callback may return any cloneable application identity. Sapsan infers
+its type from the callback. `PlayerId` is the provided numeric default.
+The server receives `ServerEvent::Connected { client_id, player_id }`. Use
+`client_id` to send to that connection and `player_id` to find the game's
+account or character. When processing an incoming message,
+`server.player_id(client_id)` looks up its sender. A returning player gets a
+fresh `ClientId` and can keep the same `PlayerId`.
+The player ID stays on the server. A client receives `Event::Connected(client_id)`.
+
+For a server-issued join token, the application delivers the token to the
+client over a trusted channel and passes its bytes to `Client::connect`.
+The server callback verifies the token and returns the identity it was issued
+for. The application owns issuance, expiry, and any single-use policy.
+
+## Drive an application loop
+
+Use `tick(now)` for a single polling call. A simulation can read commands
+before its update and send the resulting messages in the same frame.
+
+```rust
+server.poll(now)?;
+while let Some((client, command)) = server.receive(Channels::COMMANDS) {
+    server.send(client, Channels::UPDATES, handle(command))?;
+}
+server.flush(now)?;
+```
+
+`poll` reads input, advances timers and services the protected sessions. It may
+write handshake or already-pending records. `flush` gives newly queued messages
+a send opportunity subject to pacing and backpressure. For a per-client
+processing budget, collect the IDs from `connected_clients()` or use the IDs
+in your application's player list. Call `receive_from(client, channel)` up
+to the budget for each client.
+
+For fan-out, serialize once into an `Arc<[u8]>` and pass a clone to
+`server.send_shared(client, channel, key, bytes)` for each chosen recipient.
+Queue limits and outcomes apply per recipient. A full queue returns that
+reference to the caller. The application decides whether to retry, discard,
+or disconnect. Use replacement keys only for messages that supersede earlier
+unsent messages with the same key.
 
 ## Choose channels
 
@@ -26,20 +68,12 @@ ordered reliability and configures its queue using named compile-time limits.
 Updates use best-effort delivery and the default limits.
 
 ```rust
-use sapsan::{
-    Channel, ChannelLimits, ReliableOrdered, ReturnFull, Unreliable, channel_type, channels,
-};
-
-const COMMAND_LIMITS: ChannelLimits = ChannelLimits {
-    send_slots: 32,
-    max_message_bytes: 4_000,
-    ..ChannelLimits::DEFAULT
-};
+use sapsan::{ReliableOrdered, Unreliable, channels};
 
 channels! {
     pub struct Channels {
-        commands: COMMANDS = 0 => channel_type!(ReliableOrdered, ReturnFull, COMMAND_LIMITS),
-        updates: UPDATES = 1 => Channel<Unreliable>,
+        COMMANDS = 0 => ReliableOrdered { send_slots: 32, max_message_bytes: 4_000 },
+        UPDATES = 1 => Unreliable {},
     }
 }
 ```
@@ -60,19 +94,65 @@ channels! {
 Channel IDs and receive limits are checked during compilation. Queue bytes
 are allocated on demand. Messages larger than 1,000 bytes are split into
 fragments when the channel's message limit permits them. The fragment size is
-fixed at 1,000 bytes. Endpoint types also accept const parameters for the UDP
-scratch size and the packet limit per polling pass. When overriding the
-scratch size, use the same size on both ends.
+fixed at 1,000 bytes. To select a custom queue policy, put it after the
+delivery mode, as in `Unreliable(ReplacePending) {}`.
+
+Existing typed `channels!` declarations keep their version-one layout. A
+handwritten `ChannelSet` implementation must now supply `LAYOUT` and
+`replace`. The macro generates both from the channel declaration.
+
+## Configure an endpoint
+
+Both endpoints accept a compile-time profile. Override the fields you need.
+Use the same maximum UDP payload on both peers.
+
+```rust
+use sapsan::{Client, EndpointProfile, EndpointSettings, Server};
+use std::time::Duration;
+
+struct GameNetwork;
+
+impl EndpointProfile for GameNetwork {
+    const SETTINGS: EndpointSettings = EndpointSettings {
+        max_datagram_bytes: 1280,
+        packets_per_pass: 32,
+        idle_timeout: Duration::from_secs(20),
+        ..EndpointSettings::DEFAULT
+    };
+}
+
+type GameClient = Client<Channels, GameNetwork>;
+type GameServer = Server<Channels, GameNetwork>;
+```
+
+The profile also sets the admission, join retry, and heartbeat timers. DTLS
+enforces its own handshake deadline. `Limits` and `ServerConfig` set resource
+budgets when connecting or binding.
+
+To migrate an endpoint with custom type arguments, use
+`Client<Channels, Profile, Scheduler, Retry>` or its server equivalent.
+The old UDP scratch size included a truncation-detection byte. Subtract one
+to get `max_datagram_bytes`. The old packet count maps to `packets_per_pass`.
 
 ## Follow the code
 
 - [Client tick](src/client/driver.rs) and [server tick](src/server/driver.rs)
   read UDP, advance sessions, and send queued work.
-- [Session](src/session/mod.rs) joins application admission and message state.
-  [Protection](src/session/protection.rs) is the bridge to `sapsan-transport`.
-  The transport crate implements the DTLS handshake and protected datagrams.
+- [Session](src/session/mod.rs) handles admission and drives the
+  [DTLS transport](crates/sapsan-transport/src/dtls.rs) directly. Each
+  ciphertext datagram is retained until the socket accepts it.
 - [sapsan-core](crates/sapsan-core/src/lib.rs) owns channel queues, packet
   construction, reassembly, and retransmission.
+
+### Using another transport
+
+For a transport that already authenticates its peers and carries datagrams,
+use one `sapsan_core::Connection` per peer. The adapter owns admission, peer
+routing, and wire-layout agreement. Feed authenticated plaintext into
+`ingest`, call `expire(now)` on each pass, and use `ready_sends` and `prepare`
+to produce outgoing packets. Retain a prepared packet across backpressure and
+call `sent(now)` once the transport accepts it. The [delivery tests](crates/sapsan-core/tests/delivery.rs)
+exercise this path entirely in memory.
 
 ## Checks
 
