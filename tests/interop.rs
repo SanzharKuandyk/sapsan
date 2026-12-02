@@ -1,3 +1,5 @@
+#![cfg(feature = "dtls")]
+
 use std::{
     io::Read,
     net::UdpSocket,

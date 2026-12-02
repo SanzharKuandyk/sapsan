@@ -1,12 +1,6 @@
-//! DTLS 1.3 datagram protection driven by a caller-supplied clock and I/O.
+//! Nonblocking UDP I/O and the protected session interface used by its callers.
 #![forbid(unsafe_code)]
 
-mod datagram;
-mod dtls;
-mod identity;
+pub mod udp;
 
-pub use datagram::Datagram;
-pub use dtls::{
-    HANDSHAKE_TIMEOUT, Poll, Transport, TransportConfig, TransportError, is_client_hello,
-};
-pub use identity::{Certificate, Fingerprint, ServerIdentity};
+pub use sapsan_session::{Datagram, DatagramSession, Poll, ServerTransport, TransportError};

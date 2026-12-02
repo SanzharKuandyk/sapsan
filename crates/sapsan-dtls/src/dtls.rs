@@ -2,21 +2,23 @@
 
 use dimpl::{Config, Dtls, Output};
 use std::{
-    fmt, io,
+    io,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use crate::{Datagram, Fingerprint, ServerIdentity, identity::client_identity};
+use sapsan_session::{Datagram, DatagramSession, Poll, TransportError};
+
+use crate::{Fingerprint, ServerIdentity, identity::client_identity};
 
 /// Time allowed for the DTLS handshake.
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Settings shared by protected datagram sessions.
 #[derive(Debug, Clone)]
-pub struct TransportConfig(Arc<Config>);
+pub struct DtlsConfig(Arc<Config>);
 
-impl TransportConfig {
+impl DtlsConfig {
     /// Creates a DTLS 1.3 profile with the given maximum outbound UDP payload.
     ///
     /// # Errors
@@ -37,73 +39,12 @@ impl TransportConfig {
     }
 }
 
-/// A protected session error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransportError {
-    /// The server certificate failed pin verification.
-    Certificate,
-    /// The remote endpoint closed its session.
-    Closed,
-    /// Application data requires an established session.
-    NotReady,
-    /// DTLS reported a terminal error.
-    Protocol,
-}
-
-impl fmt::Display for TransportError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Certificate => "server certificate failed pin verification",
-            Self::Closed => "DTLS session closed",
-            Self::NotReady => "DTLS session is not ready for application data",
-            Self::Protocol => "DTLS reported a terminal error",
-        })
-    }
-}
-
-impl std::error::Error for TransportError {}
-
-/// Next result from a protected session.
-pub enum Poll<'transport, 'buffer> {
-    /// Internal state advanced. Poll again for more output.
-    Progress,
-    /// Authenticated application bytes.
-    Plaintext(&'buffer [u8]),
-    /// Ciphertext to hand to the network.
-    Datagram(Datagram<'transport, 'buffer>),
-    /// All current output was consumed. The instant is the next DTLS timeout.
-    Idle(Instant),
-    /// The server needs more inbound bytes before responding to this address.
-    AmplificationLimited,
-    /// The caller must provide more output space and poll again.
-    BufferTooSmall { needed: usize },
-    /// The session reached a terminal state.
-    Closed(TransportError),
-}
-
-impl fmt::Debug for Poll<'_, '_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Progress => f.write_str("Progress"),
-            Self::Plaintext(bytes) => f.debug_tuple("Plaintext").field(&bytes.len()).finish(),
-            Self::Datagram(datagram) => datagram.fmt(f),
-            Self::Idle(at) => f.debug_tuple("Idle").field(at).finish(),
-            Self::AmplificationLimited => f.write_str("AmplificationLimited"),
-            Self::BufferTooSmall { needed } => f
-                .debug_struct("BufferTooSmall")
-                .field("needed", needed)
-                .finish(),
-            Self::Closed(error) => f.debug_tuple("Closed").field(error).finish(),
-        }
-    }
-}
-
 /// A DTLS 1.3 session driven by the caller.
 ///
 /// Route datagrams from the same remote address to an instance. After each
 /// input or clock update, poll until idle, blocked or closed.
 #[derive(Debug)]
-pub struct Transport {
+pub struct DtlsSession {
     engine: Dtls,
     pin: Option<Fingerprint>,
     matched: bool,
@@ -114,9 +55,9 @@ pub struct Transport {
     sent: usize,
 }
 
-impl Transport {
+impl DtlsSession {
     /// Creates a server session with a previously validated identity.
-    pub fn server(config: &TransportConfig, identity: &ServerIdentity, now: Instant) -> Self {
+    pub fn server(config: &DtlsConfig, identity: &ServerIdentity, now: Instant) -> Self {
         Self::new(
             Dtls::new_13(config.0.clone(), identity.0.clone(), now),
             None,
@@ -127,7 +68,7 @@ impl Transport {
     ///
     /// # Errors
     /// Returns an error when the backend signing key cannot be prepared.
-    pub fn client(config: &TransportConfig, pin: Fingerprint, now: Instant) -> io::Result<Self> {
+    pub fn client(config: &DtlsConfig, pin: Fingerprint, now: Instant) -> io::Result<Self> {
         let mut engine = Dtls::new_13(config.0.clone(), client_identity()?, now);
         engine.set_active(true);
         Ok(Self::new(engine, Some(pin)))
@@ -146,11 +87,23 @@ impl Transport {
         }
     }
 
+    /// Reports whether the protected session can carry application data.
+    pub fn ready(&self) -> bool {
+        self.ready
+    }
+
+    /// Reports whether ciphertext is retained for a later poll.
+    pub fn blocked(&self) -> bool {
+        !self.pending.is_empty()
+    }
+}
+
+impl DatagramSession for DtlsSession {
     /// Feeds one received UDP datagram into the session.
     ///
     /// # Errors
     /// Returns the terminal error if DTLS cannot continue.
-    pub fn input(&mut self, ciphertext: &[u8]) -> Result<(), TransportError> {
+    fn input(&mut self, ciphertext: &[u8]) -> Result<(), TransportError> {
         if let Some(error) = self.failure {
             return Err(error);
         }
@@ -165,7 +118,7 @@ impl Transport {
     ///
     /// # Errors
     /// Returns the terminal error if DTLS cannot continue.
-    pub fn advance(&mut self, now: Instant) -> Result<(), TransportError> {
+    fn advance(&mut self, now: Instant) -> Result<(), TransportError> {
         if let Some(error) = self.failure {
             return Err(error);
         }
@@ -175,18 +128,8 @@ impl Transport {
         Ok(())
     }
 
-    /// Reports whether the protected session can carry application data.
-    pub fn ready(&self) -> bool {
-        self.ready
-    }
-
-    /// Reports whether ciphertext is retained for a later poll.
-    pub fn blocked(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
     /// Whether the established session can accept fresh plaintext this pass.
-    pub fn can_send(&self) -> bool {
+    fn can_send(&self) -> bool {
         self.ready() && !self.blocked()
     }
 
@@ -194,7 +137,7 @@ impl Transport {
     ///
     /// # Errors
     /// Returns an error if the session is unavailable or DTLS cannot queue the record.
-    pub fn send(&mut self, plaintext: &[u8]) -> Result<(), TransportError> {
+    fn send(&mut self, plaintext: &[u8]) -> Result<(), TransportError> {
         if let Some(error) = self.failure {
             return Err(error);
         }
@@ -208,7 +151,7 @@ impl Transport {
     }
 
     /// Queues a best-effort close notification.
-    pub fn close(&mut self) {
+    fn close(&mut self) {
         let _ = self.engine.close();
     }
 
@@ -216,7 +159,7 @@ impl Transport {
     ///
     /// A datagram is retained until its transmission is confirmed. Plaintext
     /// borrows the scratch space.
-    pub fn poll<'transport, 'buffer>(
+    fn poll<'transport, 'buffer>(
         &'transport mut self,
         output: &'buffer mut [u8],
     ) -> Poll<'transport, 'buffer> {
@@ -225,7 +168,7 @@ impl Transport {
         }
         if self.blocked() {
             if !self.can_amplify(self.pending.len()) {
-                return Poll::AmplificationLimited;
+                return Poll::Blocked;
             }
             return Poll::Datagram(Datagram::retained(&mut self.pending, &mut self.sent));
         }
@@ -234,7 +177,7 @@ impl Transport {
             Output::Packet(bytes) => {
                 if !self.can_amplify(bytes.len()) {
                     self.pending.extend_from_slice(bytes);
-                    return Poll::AmplificationLimited;
+                    return Poll::Blocked;
                 }
                 Poll::Datagram(Datagram::fresh(bytes, &mut self.pending, &mut self.sent))
             }
@@ -261,7 +204,9 @@ impl Transport {
             _ => Poll::Progress,
         }
     }
+}
 
+impl DtlsSession {
     fn fail(&mut self, error: TransportError) -> TransportError {
         self.ready = false;
         self.failure = Some(error);
@@ -276,6 +221,6 @@ impl Transport {
 }
 
 /// Checks for a DTLS ClientHello header before allocating a server session.
-pub fn is_client_hello(packet: &[u8]) -> bool {
+pub(crate) fn is_client_hello(packet: &[u8]) -> bool {
     packet.len() >= 25 && matches!(packet[..5], [22, 0xfe, 0xfd | 0xff, 0, 0]) && packet[13] == 1
 }

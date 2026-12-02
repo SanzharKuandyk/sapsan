@@ -3,6 +3,7 @@
 use super::{Admitted, Session};
 use crate::{ClientId, DisconnectReason};
 use sapsan_core::{ChannelSet, Connection, Limits, PACKET_SIZE, RetryTiming};
+use sapsan_transport::DatagramSession;
 use std::time::Instant;
 
 pub(crate) const MAX_CREDENTIAL: usize = 256;
@@ -46,7 +47,7 @@ impl Role {
     }
 }
 
-impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
+impl<C: ChannelSet, R: RetryTiming, T: DatagramSession> Session<C, R, T> {
     pub(super) fn application(
         &mut self,
         packet: &[u8],
@@ -76,7 +77,7 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
                     self.response = Some(Reply::Incompatible);
                 } else if credential.len() <= MAX_CREDENTIAL {
                     if let Some(id) = admit(credential) {
-                        self.open(id, limits)?;
+                        self.open(id, limits, now)?;
                         self.response = Some(Reply::Accepted(id));
                     } else {
                         self.response = Some(Reply::Rejected);
@@ -85,7 +86,7 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
             }
             (Some((&ACCEPT, data)), Role::Client { .. }) if self.admitted.is_none() => {
                 if let Ok(bytes) = <[u8; 8]>::try_from(data) {
-                    self.open(ClientId(u64::from_be_bytes(bytes)), limits)?;
+                    self.open(ClientId(u64::from_be_bytes(bytes)), limits, now)?;
                     if let Role::Client { join, .. } = &mut self.role {
                         join.fill(0);
                         join.clear();
@@ -110,31 +111,32 @@ impl<C: ChannelSet, R: RetryTiming> Session<C, R> {
         Ok(())
     }
 
-    fn open(&mut self, id: ClientId, limits: Limits) -> Result<(), DisconnectReason> {
+    fn open(&mut self, id: ClientId, limits: Limits, now: Instant) -> Result<(), DisconnectReason> {
         let messages = Connection::new(limits).map_err(|_| DisconnectReason::Transport)?;
         self.admitted = Some(Admitted { id, messages });
+        self.next_control = Some(now);
         Ok(())
     }
 
     pub(crate) fn control(&mut self, now: Instant) -> Result<(), DisconnectReason> {
-        if !self.protection.can_send()
+        if !self.transport.can_send()
             || self.messages().is_some_and(Connection::has_prepared_packet)
         {
             return Ok(());
         }
         if let Some(reply) = self.response.take() {
-            return self.protection.send(&reply.encode()).map_err(Into::into);
+            return self.transport.send(&reply.encode()).map_err(Into::into);
         }
         if self.next_control.is_some_and(|at| now >= at) {
             if let Role::Client { join, .. } = &self.role
                 && self.admitted.is_none()
             {
-                self.protection.send(join)?;
+                self.transport.send(join)?;
                 self.next_control = now.checked_add(self.settings.join_interval);
                 return Ok(());
             }
             if self.admitted.is_some() {
-                self.protection.send(&[HEARTBEAT])?;
+                self.transport.send(&[HEARTBEAT])?;
                 self.next_control = now.checked_add(self.settings.heartbeat_interval);
             }
         }

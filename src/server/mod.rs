@@ -3,13 +3,12 @@
 mod driver;
 
 use crate::{
-    AdaptiveRetry, Certificate, ChannelSet, ClientId, DeficitRoundRobin, DisconnectReason,
-    EndpointProfile, Limits, Message, PlayerId, ReadySend, RetryTiming, Scheduler, SendError,
-    SendOutcome, ServerEvent, Trace,
-    session::{ServerProtection, Session},
-    socket::bind,
+    AdaptiveRetry, ChannelSet, ClientId, DeficitRoundRobin, DisconnectReason, EndpointProfile,
+    Limits, Message, PlayerId, ReadySend, RetryTiming, Scheduler, SendError, SendOutcome,
+    ServerEvent, Trace, session::Session,
 };
 use sapsan_core::Connection;
+use sapsan_transport::{DatagramSession, ServerTransport, udp};
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
@@ -57,13 +56,14 @@ pub struct Server<
     S = DeficitRoundRobin,
     R = AdaptiveRetry,
     Identity = PlayerId,
+    T = crate::DefaultTransport,
 > {
     profile: std::marker::PhantomData<fn() -> P>,
     socket: UdpSocket,
     config: ServerConfig,
-    protection: ServerProtection,
+    transport: Box<dyn ServerTransport<Session = T> + Send>,
     wire: &'static [u8],
-    sessions: BTreeMap<SocketAddr, Session<C, R>>,
+    sessions: BTreeMap<SocketAddr, Session<C, R, T>>,
     clients: BTreeMap<ClientId, ConnectedClient<Identity>>,
     next_id: u64,
     queued_bytes: usize,
@@ -76,21 +76,29 @@ pub struct Server<
     receive_cursors: BTreeMap<u8, ClientId>,
 }
 
-impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming> Server<C, P, S, R> {
-    /// Binds a UDP socket and installs the game's credential check.
+impl<
+    C: ChannelSet,
+    P: EndpointProfile,
+    S: Scheduler,
+    R: RetryTiming,
+    Identity: Clone,
+    T: DatagramSession,
+> Server<C, P, S, R, Identity, T>
+{
+    /// Binds a socket, configures the transport, and installs the game's credential check.
     ///
     /// `tick` calls the callback after establishing the protected connection.
     /// Return the authenticated player's ID to admit the connection, or `None` to
-    /// reject it. Credentials up to 256 bytes are supported.
+    /// reject it. The transport factory receives the maximum UDP payload.
     ///
     /// # Errors
     /// Returns an error if the socket cannot bind or the limits are invalid.
-    pub fn bind<Identity: Clone>(
+    pub fn bind_with_transport<B: ServerTransport<Session = T> + Send + 'static>(
         addr: impl ToSocketAddrs,
-        identity: Certificate,
         config: ServerConfig,
         authorize: impl FnMut(&[u8]) -> Option<Identity> + Send + 'static,
-    ) -> io::Result<Server<C, P, S, R, Identity>> {
+        create_transport: impl FnOnce(usize) -> io::Result<B>,
+    ) -> io::Result<Self> {
         const { P::SETTINGS.validate() };
         let wire = Connection::<C, R>::admission_settings(config.connection)?;
         if config.max_clients == 0
@@ -105,13 +113,13 @@ impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming> Server<C, 
                 "invalid server capacity",
             ));
         }
-        let protection = ServerProtection::new(identity, P::SETTINGS.max_datagram_bytes)?;
-        let socket = bind(addr)?;
-        Ok(Server {
+        let transport = create_transport(P::SETTINGS.max_datagram_bytes)?;
+        let socket = udp::bind(addr)?;
+        Ok(Self {
             profile: std::marker::PhantomData,
             socket,
             config,
-            protection,
+            transport: Box::new(transport),
             wire,
             sessions: BTreeMap::new(),
             clients: BTreeMap::new(),
@@ -126,11 +134,7 @@ impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming> Server<C, 
             receive_cursors: BTreeMap::new(),
         })
     }
-}
 
-impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming, Identity: Clone>
-    Server<C, P, S, R, Identity>
-{
     /// Returns the bound socket address.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()

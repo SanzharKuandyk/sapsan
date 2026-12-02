@@ -3,12 +3,18 @@
 use super::{ConnectedClient, Server};
 use crate::{
     ChannelSet, ClientId, EndpointProfile, RetryTiming, Scheduler, ServerEvent, session::Session,
-    socket::receive_from,
 };
+use sapsan_transport::{DatagramSession, udp};
 use std::{io, net::SocketAddr, time::Instant};
 
-impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming, Identity: Clone>
-    Server<C, P, S, R, Identity>
+impl<
+    C: ChannelSet,
+    P: EndpointProfile,
+    S: Scheduler,
+    R: RetryTiming,
+    Identity: Clone,
+    T: DatagramSession,
+> Server<C, P, S, R, Identity, T>
 {
     /// Advances the server using a monotonically increasing time.
     ///
@@ -27,23 +33,24 @@ impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming, Identity: 
     }
 
     fn receive_datagrams(&mut self, now: Instant) -> io::Result<()> {
-        let mut scratch = [0; crate::socket::SCRATCH_BYTES];
+        let mut scratch = [0; udp::SCRATCH_BYTES];
         let buffer = &mut scratch[..=P::SETTINGS.max_datagram_bytes];
         for _ in 0..P::SETTINGS.packets_per_pass {
-            let Some((size, addr)) = receive_from(&self.socket, buffer)? else {
+            let Some((size, addr)) = udp::receive_from(&self.socket, buffer)? else {
                 break;
             };
             if size > P::SETTINGS.max_datagram_bytes {
                 continue;
             }
             if !self.sessions.contains_key(&addr) {
-                if !sapsan_transport::is_client_hello(&buffer[..size])
+                if !self.transport.accepts(&buffer[..size])
                     || self.sessions.len().saturating_sub(self.clients.len())
                         >= self.config.max_handshakes
                 {
                     continue;
                 }
-                let state = Session::server(&self.protection, self.wire, &P::SETTINGS, now);
+                let state =
+                    Session::server(self.transport.start(now), self.wire, &P::SETTINGS, now);
                 self.sessions.insert(addr, state);
             }
             if let Some(state) = self.sessions.get_mut(&addr)

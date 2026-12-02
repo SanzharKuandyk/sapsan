@@ -1,0 +1,12 @@
+[package]
+name = "sapsan-dtls"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+dimpl = { version = "0.9.0", default-features = false, features = ["rust-crypto"] }
+p256 = { version = "0.14.0", default-features = false, features = ["pkcs8"] }
+rand = "0.10.3"
+sapsan-session = { path = "../sapsan-session", version = "0.1.0" }
+sha2 = { version = "0.11.1", default-features = false }

@@ -639,6 +639,7 @@ name = "sapsan"
 version = "0.1.0"
 dependencies = [
  "sapsan-core",
+ "sapsan-dtls",
  "sapsan-transport",
 ]
 
@@ -647,13 +648,25 @@ name = "sapsan-core"
 version = "0.1.0"
 
 [[package]]
-name = "sapsan-transport"
+name = "sapsan-dtls"
 version = "0.1.0"
 dependencies = [
  "dimpl",
  "p256",
  "rand",
+ "sapsan-session",
  "sha2",
+]
+
+[[package]]
+name = "sapsan-session"
+version = "0.1.0"
+
+[[package]]
+name = "sapsan-transport"
+version = "0.1.0"
+dependencies = [
+ "sapsan-session",
 ]
 
 [[package]]

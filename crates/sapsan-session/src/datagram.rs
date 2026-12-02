@@ -12,7 +12,10 @@ pub struct Datagram<'transport, 'buffer> {
 }
 
 impl<'transport, 'buffer> Datagram<'transport, 'buffer> {
-    pub(crate) fn fresh(
+    /// Borrows new ciphertext and retains it in `pending` if transmission is deferred.
+    ///
+    /// The backend must pass an empty `pending` buffer for a fresh datagram.
+    pub fn fresh(
         bytes: &'buffer [u8],
         pending: &'transport mut Vec<u8>,
         sent_bytes: &'transport mut usize,
@@ -24,10 +27,8 @@ impl<'transport, 'buffer> Datagram<'transport, 'buffer> {
         }
     }
 
-    pub(crate) fn retained(
-        pending: &'transport mut Vec<u8>,
-        sent_bytes: &'transport mut usize,
-    ) -> Self {
+    /// Returns ciphertext retained after an earlier send attempt.
+    pub fn retained(pending: &'transport mut Vec<u8>, sent_bytes: &'transport mut usize) -> Self {
         Self {
             fresh: None,
             pending,

@@ -1,6 +1,9 @@
+#![cfg(feature = "dtls")]
+
 use std::time::{Duration, Instant};
 
-use sapsan_transport::{Certificate, Poll, Transport, TransportConfig, TransportError};
+use sapsan_dtls::{Certificate, DtlsConfig, DtlsSession};
+use sapsan_transport::{DatagramSession, Poll, TransportError};
 
 #[test]
 fn protected_datagrams_can_be_driven_in_memory() {
@@ -10,10 +13,10 @@ fn protected_datagrams_can_be_driven_in_memory() {
     );
     let pin = certificate.fingerprint();
     let identity = certificate.into_server_identity().unwrap();
-    let config = TransportConfig::new(1150).unwrap();
+    let config = DtlsConfig::new(1150).unwrap();
     let mut now = Instant::now();
-    let mut client = Transport::client(&config, pin, now).unwrap();
-    let mut server = Transport::server(&config, &identity, now);
+    let mut client = DtlsSession::client(&config, pin, now).unwrap();
+    let mut server = DtlsSession::server(&config, &identity, now);
     assert_eq!(client.send(b"too early"), Err(TransportError::NotReady));
 
     for _ in 0..64 {
@@ -63,7 +66,7 @@ fn protected_datagrams_can_be_driven_in_memory() {
     assert!(delivered);
 }
 
-fn transfer(sender: &mut Transport, receiver: &mut Transport) {
+fn transfer(sender: &mut DtlsSession, receiver: &mut DtlsSession) {
     let mut scratch = [0; 1150];
     for _ in 0..64 {
         match sender.poll(&mut scratch) {
@@ -72,7 +75,7 @@ fn transfer(sender: &mut Transport, receiver: &mut Transport) {
                 datagram.sent();
             }
             Poll::Progress => {}
-            Poll::Idle(_) | Poll::AmplificationLimited => return,
+            Poll::Idle(_) | Poll::Blocked => return,
             event => panic!("unexpected handshake event {event:?}"),
         }
     }

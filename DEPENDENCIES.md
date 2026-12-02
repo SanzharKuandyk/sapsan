@@ -9,7 +9,7 @@ release with credible unresolved compromise evidence before building.
 
 ## Initial DTLS profile
 
-The `sapsan-transport` crate uses dimpl 0.9.0 with its RustCrypto provider and disables the
+The `sapsan-dtls` crate uses dimpl 0.9.0 with its RustCrypto provider and disables the
 default provider and certificate-generation features. This avoids a bundled
 native crypto build. Sapsan uses SHA-256 to check certificate pins and uses
 the already selected P-256 and rand packages for the local signing key dimpl
@@ -28,3 +28,11 @@ Older transitive releases include the curve25519-dalek derive companion,
 These are published stable versions within the selected upstream dependency
 constraints. Their roles are curve code generation, number traits, build
 configuration, constant-time helpers, parsing, flags, and field arithmetic.
+
+## Current advisory
+
+RustSec reports RUSTSEC-2026-0620 for `curve25519-dalek` 5.0.0. Cargo's
+reverse dependency tree shows that the only path to this crate is through
+`x25519-dalek` in dimpl. RustSec lists the x-only multiplication used by
+`x25519-dalek` as unaffected. The patched release is 5.1.0. The CI audit
+still reports the finding. [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)

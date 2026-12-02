@@ -1,12 +1,15 @@
+#![cfg(feature = "dtls")]
+
 use std::{
     net::UdpSocket,
     time::{Duration, Instant},
 };
 
 use sapsan::{
-    Certificate, Channel, Client, DisconnectReason, EndpointProfile, EndpointSettings, Event,
-    Fingerprint, Limits, PlayerId, ReliableOrdered, ReplacePending, SendError, SendOutcome, Server,
-    ServerConfig, ServerEvent, Trace, Unreliable, channels,
+    AdaptiveRetry, Certificate, Channel, Client, DefaultProfile, DeficitRoundRobin,
+    DisconnectReason, EndpointProfile, EndpointSettings, Event, Fingerprint, Limits, PlayerId,
+    ReliableOrdered, ReplacePending, SendError, SendOutcome, Server, ServerConfig, ServerEvent,
+    Trace, Unreliable, channels,
 };
 
 channels! {
@@ -61,6 +64,58 @@ fn profile_controls_the_admission_deadline() {
         client.next_event(),
         Some(Event::Disconnected(None, DisconnectReason::Timeout))
     );
+}
+
+#[test]
+fn admission_starts_keepalives_before_the_next_join_retry() {
+    struct FastIdle;
+    impl EndpointProfile for FastIdle {
+        const SETTINGS: EndpointSettings = EndpointSettings {
+            join_interval: Duration::from_secs(1),
+            heartbeat_interval: Duration::from_millis(40),
+            idle_timeout: Duration::from_millis(120),
+            ..EndpointSettings::DEFAULT
+        };
+    }
+
+    let identity = certificate();
+    let pin = identity.fingerprint();
+    let mut server = Server::<Layout, FastIdle>::bind(
+        ("127.0.0.1", 0),
+        identity,
+        ServerConfig::default(),
+        |_| Some(PlayerId(1)),
+    )
+    .unwrap();
+    let mut now = Instant::now();
+    let mut client = Client::<Layout, FastIdle>::connect(
+        ("127.0.0.1", 0),
+        server.local_addr().unwrap(),
+        pin,
+        &[],
+        Limits::default(),
+        now,
+    )
+    .unwrap();
+
+    // Advance four idle intervals without sending any application messages.
+    for _ in 0..96 {
+        client.tick(now).unwrap();
+        server.tick(now).unwrap();
+        advance(&mut now);
+    }
+    let id = client.id().expect("the client should still be connected");
+    assert_eq!(client.next_event(), Some(Event::Connected(id)));
+    assert_eq!(client.next_event(), None);
+    assert_eq!(server.player_id(id), Some(PlayerId(1)));
+    assert_eq!(
+        server.next_event(),
+        Some(ServerEvent::Connected {
+            client_id: id,
+            player_id: PlayerId(1)
+        })
+    );
+    assert_eq!(server.next_event(), None);
 }
 
 #[test]
@@ -424,16 +479,17 @@ fn healthy_client_makes_progress_during_an_ack_stall() {
 }
 
 #[test]
-fn split_loop_routes_by_peer_and_releases_shared_send_budget() {
+fn split_loop_routes_by_client_and_releases_shared_send_budget() {
     use std::sync::Arc;
 
+    type AccountServer = Server<Layout, DefaultProfile, DeficitRoundRobin, AdaptiveRetry, String>;
     let identity = certificate();
     let pin = identity.fingerprint();
     let config = ServerConfig {
         send_bytes: 32,
         ..ServerConfig::default()
     };
-    let mut server = Server::<Layout>::bind(("127.0.0.1", 0), identity, config, |bytes| {
+    let mut server = AccountServer::bind(("127.0.0.1", 0), identity, config, |bytes| {
         std::str::from_utf8(bytes).ok().map(str::to_owned)
     })
     .unwrap();

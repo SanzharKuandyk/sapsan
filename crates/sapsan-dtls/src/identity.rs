@@ -1,4 +1,4 @@
-//! Certificate inputs, fingerprinting and backend key conversion.
+//! DTLS certificate inputs, fingerprinting and backend key conversion.
 
 use dimpl::DtlsCertificate;
 use p256::{elliptic_curve::Generate, pkcs8::EncodePrivateKey};

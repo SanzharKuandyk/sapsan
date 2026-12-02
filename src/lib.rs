@@ -7,10 +7,11 @@
 
 mod client;
 mod config;
+#[cfg(feature = "dtls")]
+mod dtls;
 mod event;
 mod server;
 mod session;
-mod socket;
 
 pub use client::Client;
 pub use config::{DefaultProfile, EndpointProfile, EndpointSettings};
@@ -23,7 +24,15 @@ pub use sapsan_core::{
     RetryTiming, ReturnFull, Scheduler, SendError, SendOutcome, Trace, Unreliable, channel_type,
     channels,
 };
-pub use sapsan_transport::{Certificate, Fingerprint};
+#[doc(hidden)]
+#[cfg(feature = "dtls")]
+pub use sapsan_dtls::DtlsSession as DefaultTransport;
+#[cfg(feature = "dtls")]
+pub use sapsan_dtls::{Certificate, Fingerprint};
+#[doc(hidden)]
+#[cfg(not(feature = "dtls"))]
+pub type DefaultTransport = ();
+pub use sapsan_transport as transport;
 pub use server::{Server, ServerConfig};
 
 /// An owned, complete application message.

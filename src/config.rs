@@ -33,7 +33,7 @@ impl EndpointSettings {
     pub(crate) const fn validate(self) {
         assert!(
             self.max_datagram_bytes >= 1150
-                && self.max_datagram_bytes < crate::socket::SCRATCH_BYTES,
+                && self.max_datagram_bytes < sapsan_transport::udp::SCRATCH_BYTES,
             "UDP payload must be 1150..=1472 bytes"
         );
         assert!(self.packets_per_pass > 0, "packet budget must be positive");
@@ -59,23 +59,28 @@ impl EndpointSettings {
 /// Supplies an endpoint's local policy at compile time.
 ///
 /// Invalid settings fail when the endpoint constructor is compiled.
-///
-/// ```compile_fail,E0080
-/// use sapsan::{channels, Client, EndpointProfile, EndpointSettings, Fingerprint, Limits, ReliableOrdered};
-/// use std::time::Instant;
-///
-/// channels! { struct Channels { DATA = 0 => ReliableOrdered {} } }
-/// struct Invalid;
-/// impl EndpointProfile for Invalid {
-///     const SETTINGS: EndpointSettings = EndpointSettings {
-///         packets_per_pass: 0, ..EndpointSettings::DEFAULT
-///     };
-/// }
-/// let _ = Client::<Channels, Invalid>::connect(
-///     ("127.0.0.1", 0), "127.0.0.1:1234".parse().unwrap(),
-///     Fingerprint::of_der(&[]), &[], Limits::default(), Instant::now(),
-/// );
-/// ```
+#[cfg_attr(
+    feature = "dtls",
+    doc = r#"
+
+```compile_fail,E0080
+use sapsan::{channels, Client, EndpointProfile, EndpointSettings, Fingerprint, Limits, ReliableOrdered};
+use std::time::Instant;
+
+channels! { struct Channels { DATA = 0 => ReliableOrdered {} } }
+struct Invalid;
+impl EndpointProfile for Invalid {
+    const SETTINGS: EndpointSettings = EndpointSettings {
+        packets_per_pass: 0, ..EndpointSettings::DEFAULT
+    };
+}
+let _ = Client::<Channels, Invalid>::connect(
+    ("127.0.0.1", 0), "127.0.0.1:1234".parse().unwrap(),
+    Fingerprint::of_der(&[]), &[], Limits::default(), Instant::now(),
+);
+```
+"#
+)]
 pub trait EndpointProfile {
     /// Local policy used for every endpoint instantiated with this profile.
     const SETTINGS: EndpointSettings;

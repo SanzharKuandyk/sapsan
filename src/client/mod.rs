@@ -4,12 +4,11 @@ mod driver;
 
 use crate::{
     AdaptiveRetry, ChannelSet, ClientId, DeficitRoundRobin, DisconnectReason, EndpointProfile,
-    Event, Fingerprint, Limits, Message, ReadySend, RetryTiming, Scheduler, SendError, SendOutcome,
-    Trace,
+    Event, Limits, Message, ReadySend, RetryTiming, Scheduler, SendError, SendOutcome, Trace,
     session::{MAX_CREDENTIAL, Session},
-    socket::bind,
 };
 use sapsan_core::Connection;
+use sapsan_transport::{DatagramSession, udp};
 use std::{
     collections::VecDeque,
     io,
@@ -19,11 +18,17 @@ use std::{
 
 /// Caller-driven network client.
 /// The optional profile selects local polling and session settings.
-pub struct Client<C, P = crate::DefaultProfile, S = DeficitRoundRobin, R = AdaptiveRetry> {
+pub struct Client<
+    C,
+    P = crate::DefaultProfile,
+    S = DeficitRoundRobin,
+    R = AdaptiveRetry,
+    T = crate::DefaultTransport,
+> {
     profile: std::marker::PhantomData<fn() -> P>,
     socket: UdpSocket,
     remote: SocketAddr,
-    session: Option<Session<C, R>>,
+    session: Option<Session<C, R, T>>,
     limits: Limits,
     scheduler: S,
     ready: Vec<ReadySend>,
@@ -31,20 +36,22 @@ pub struct Client<C, P = crate::DefaultProfile, S = DeficitRoundRobin, R = Adapt
     events: VecDeque<Event>,
 }
 
-impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming> Client<C, P, S, R> {
-    /// Binds a local socket and starts connecting to the remote server.
+impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming, T: DatagramSession>
+    Client<C, P, S, R, T>
+{
+    /// Binds a socket and creates a protected association for the remote address.
     ///
-    /// Provision the expected certificate pin through a trusted channel.
+    /// The factory receives the maximum UDP payload and the connection's start time.
     ///
     /// # Errors
     /// Returns an error for invalid limits, an oversized credential or a socket failure.
-    pub fn connect(
+    pub fn connect_with_transport(
         local: impl ToSocketAddrs,
         remote: SocketAddr,
-        pin: Fingerprint,
         credential: &[u8],
         limits: Limits,
         now: Instant,
+        create_transport: impl FnOnce(usize, Instant) -> io::Result<T>,
     ) -> io::Result<Self> {
         const { P::SETTINGS.validate() };
         let wire = Connection::<C, R>::admission_settings(limits)?;
@@ -54,12 +61,19 @@ impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming> Client<C, 
                 "credential exceeds 256 bytes",
             ));
         }
-        let socket = bind(local)?;
+        let socket = udp::bind(local)?;
+        let transport = create_transport(P::SETTINGS.max_datagram_bytes, now)?;
         Ok(Self {
             profile: std::marker::PhantomData,
             socket,
             remote,
-            session: Some(Session::client(&P::SETTINGS, pin, wire, credential, now)?),
+            session: Some(Session::client(
+                &P::SETTINGS,
+                transport,
+                wire,
+                credential,
+                now,
+            )),
             limits,
             scheduler: S::default(),
             ready: Vec::new(),

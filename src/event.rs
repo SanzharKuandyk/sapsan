@@ -36,6 +36,8 @@ pub enum ServerEvent<Identity = PlayerId> {
 /// Why a connection closed or failed to open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisconnectReason {
+    /// The remote endpoint did not pass the transport's authentication checks.
+    Authentication,
     /// The server leaf certificate failed pin verification.
     Certificate,
     /// The application declined the credential or capacity was exhausted.
@@ -55,6 +57,7 @@ use sapsan_transport::TransportError;
 impl From<TransportError> for DisconnectReason {
     fn from(error: TransportError) -> Self {
         match error {
+            TransportError::Authentication => Self::Authentication,
             TransportError::Certificate => Self::Certificate,
             TransportError::Closed => Self::Closed,
             TransportError::NotReady | TransportError::Protocol => Self::Transport,

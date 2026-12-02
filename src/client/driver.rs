@@ -1,10 +1,13 @@
 //! Read incoming UDP, advance the connection, and send queued work.
 
 use super::Client;
-use crate::{ChannelSet, EndpointProfile, Event, RetryTiming, Scheduler, socket::receive_from};
+use crate::{ChannelSet, EndpointProfile, Event, RetryTiming, Scheduler};
+use sapsan_transport::{DatagramSession, udp};
 use std::{io, time::Instant};
 
-impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming> Client<C, P, S, R> {
+impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming, T: DatagramSession>
+    Client<C, P, S, R, T>
+{
     /// Reads the socket, advances timers, and sends queued work.
     ///
     /// Supply a monotonically increasing clock. Use `next_event` to observe
@@ -30,13 +33,13 @@ impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming> Client<C, 
     }
 
     fn receive_datagrams(&mut self, now: Instant) -> io::Result<()> {
-        let mut scratch = [0; crate::socket::SCRATCH_BYTES];
+        let mut scratch = [0; udp::SCRATCH_BYTES];
         let buffer = &mut scratch[..=P::SETTINGS.max_datagram_bytes];
         for _ in 0..P::SETTINGS.packets_per_pass {
             let Some(session) = &mut self.session else {
                 break;
             };
-            let Some((size, addr)) = receive_from(&self.socket, buffer)? else {
+            let Some((size, addr)) = udp::receive_from(&self.socket, buffer)? else {
                 break;
             };
             if addr != self.remote || size > P::SETTINGS.max_datagram_bytes {
