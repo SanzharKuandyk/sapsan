@@ -99,19 +99,32 @@ pub trait ClientTransport {
 /// Event delivered by a [`ServerTransport`] during [`ServerTransport::poll`].
 pub enum ServerTransportEvent<'a> {
     /// A new peer connection was opened by the transport.
-    ///
-    /// `identity` carries optional transport-authenticated peer identity bytes
-    /// (for example, an 8-byte little-endian SteamID64 on a Steam transport).
     Connected {
+        /// Transport-assigned peer handle.
         peer: PeerId,
+        /// Optional transport-authenticated peer identity bytes
+        /// (for example, an 8-byte little-endian SteamID64 on a Steam transport).
         identity: Option<&'a [u8]>,
     },
     /// Authenticated application payload received from `peer`.
-    Plaintext { peer: PeerId, bytes: &'a [u8] },
+    Plaintext {
+        /// Transport-assigned peer handle.
+        peer: PeerId,
+        /// Authenticated plaintext packet bytes.
+        bytes: &'a [u8],
+    },
     /// All queued outbound datagrams for `peer` have been accepted by the network.
-    Flushed { peer: PeerId },
+    Flushed {
+        /// Transport-assigned peer handle.
+        peer: PeerId,
+    },
     /// The transport closed or failed for `peer`.
-    Disconnected { peer: PeerId, error: TransportError },
+    Disconnected {
+        /// Transport-assigned peer handle.
+        peer: PeerId,
+        /// Transport-level reason the peer disconnected.
+        error: TransportError,
+    },
 }
 
 impl fmt::Debug for ServerTransportEvent<'_> {

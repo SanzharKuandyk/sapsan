@@ -1,8 +1,14 @@
 [package]
 name = "sapsan-steam"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.100"
+description = "Steam NetworkingSockets P2P transport backend for Sapsan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["steam", "steamworks", "networking", "gamedev", "p2p"]
+categories = ["network-programming", "game-development"]
 
 [dependencies]
 sapsan-core = { path = "../sapsan-core", version = "0.1.0" }

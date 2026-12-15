@@ -27,7 +27,10 @@ pub enum SessionPoll<'transport, 'buffer> {
     /// The session needs more input before it can emit another datagram.
     Blocked,
     /// The caller must provide more output space and poll again.
-    BufferTooSmall { needed: usize },
+    BufferTooSmall {
+        /// Minimum buffer size in bytes required for the pending output.
+        needed: usize,
+    },
     /// The session reached a terminal state.
     Closed(TransportError),
 }

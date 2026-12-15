@@ -127,8 +127,10 @@ impl Layout {
 ///
 /// Each connection owns an instance of this type to hold per-channel queue strategies.
 pub trait ChannelSet: Default {
+    /// Compile-time validated channel table and wire-layout descriptor.
     const LAYOUT: &'static Layout;
 
+    /// Returns the ascending slice of declared channel wire IDs.
     fn ids() -> &'static [u8] {
         Self::LAYOUT.ids
     }

@@ -21,6 +21,7 @@ pub use metrics::ConnectionStats;
 use metrics::Metrics;
 use send::Commit;
 
+/// Per-connection memory, reassembly, and tracing limits.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Maximum queued and in-flight payload bytes.
@@ -49,29 +50,54 @@ impl Default for Limits {
 pub enum Trace {
     /// Queue decision and resulting connection-wide payload charge.
     Queue {
+        /// Channel wire ID.
         channel: u8,
+        /// Whether the message was queued, replaced, or rejected (`None`).
         outcome: Option<SendOutcome>,
+        /// Connection-wide queued and in-flight payload bytes after the decision.
         charged: usize,
     },
     /// A frame was handed to the socket.
     Sent {
+        /// Channel wire ID.
         channel: u8,
+        /// Per-channel message sequence number.
         message: u64,
+        /// Zero-based fragment index within the message.
         part: usize,
+        /// Whether this transmission was a retry of an unacknowledged fragment.
         retry: bool,
     },
     /// An application packet and its frames were handed to the socket.
-    PacketSent { bytes: usize, frames: usize },
+    PacketSent {
+        /// Encoded application packet length in bytes.
+        bytes: usize,
+        /// Number of frames packed into the packet.
+        frames: usize,
+    },
     /// An authenticated fragment passed the receive checks.
     Received {
+        /// Channel wire ID.
         channel: u8,
+        /// Per-channel message sequence number.
         message: u64,
+        /// Zero-based fragment index within the message.
         part: usize,
     },
     /// An incomplete unreliable assembly expired.
-    Expired { channel: u8, count: usize },
+    Expired {
+        /// Channel wire ID.
+        channel: u8,
+        /// Number of incomplete messages dropped on this sweep.
+        count: usize,
+    },
     /// A complete message was returned to the application.
-    Delivered { channel: u8, bytes: usize },
+    Delivered {
+        /// Channel wire ID.
+        channel: u8,
+        /// Complete message payload length in bytes.
+        bytes: usize,
+    },
 }
 
 /// Per-connection state for authenticated Sapsan application packets.

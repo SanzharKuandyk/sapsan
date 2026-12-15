@@ -1,5 +1,11 @@
 [package]
 name = "sapsan-core"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.100"
+description = "Deterministic sans-IO message channels, fragmentation, pacing, and congestion control for Sapsan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["udp", "networking", "gamedev", "sans-io", "channels"]
+categories = ["network-programming", "game-development"]

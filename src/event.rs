@@ -39,13 +39,18 @@ pub enum Event {
 pub enum ServerEvent<Identity = PlayerId> {
     /// The game admitted this player on a new connection.
     Connected {
+        /// Server-assigned connection handle.
         client_id: ClientId,
+        /// Application identity returned by the admission authorizer.
         player_id: Identity,
     },
     /// This player's connection ended.
     Disconnected {
+        /// Server-assigned connection handle.
         client_id: ClientId,
+        /// Application identity that owned the connection.
         player_id: Identity,
+        /// Reason the connection ended.
         reason: DisconnectReason,
     },
 }
