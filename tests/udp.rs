@@ -639,3 +639,50 @@ fn split_loop_routes_by_client_and_releases_shared_send_budget() {
         .send(second_id, Layout::RELIABLE, vec![8; 32])
         .unwrap();
 }
+
+#[test]
+fn generated_self_signed_certificate_completes_dtls_exchange() {
+    let identity = Certificate::generate_self_signed().unwrap();
+    let pin = identity.fingerprint();
+    let mut server = Server::<Layout>::bind(
+        ("127.0.0.1", 0),
+        identity,
+        ServerConfig::default(),
+        |credential| (credential == b"ephemeral").then_some(PlayerId(99)),
+    )
+    .unwrap();
+    let mut now = Instant::now();
+    let mut client = Client::<Layout>::connect(
+        ("127.0.0.1", 0),
+        server.local_addr().unwrap(),
+        pin,
+        b"ephemeral",
+        Limits::default(),
+        now,
+    )
+    .unwrap();
+    for _ in 0..300 {
+        client.tick(now).unwrap();
+        server.tick(now).unwrap();
+        advance(&mut now);
+        if client.id().is_some() {
+            break;
+        }
+    }
+    let id = client
+        .id()
+        .expect("admitted with generated self-signed cert");
+    assert_eq!(server.player_id(id), Some(PlayerId(99)));
+    client.send(Layout::RELIABLE, b"ping".to_vec()).unwrap();
+    let mut delivered = None;
+    for _ in 0..64 {
+        client.tick(now).unwrap();
+        server.tick(now).unwrap();
+        advance(&mut now);
+        delivered = delivered.or_else(|| server.receive(Layout::RELIABLE));
+        if delivered.is_some() {
+            break;
+        }
+    }
+    assert_eq!(delivered, Some((id, b"ping".to_vec())));
+}

@@ -1,6 +1,7 @@
 //! Nonblocking UDP + DTLS 1.3 transport backend for Sapsan.
 #![forbid(unsafe_code)]
 
+mod cert;
 mod client;
 mod datagram;
 mod dtls;

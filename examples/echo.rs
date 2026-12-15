@@ -18,11 +18,7 @@ channels! {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // Public fixture credentials for this loopback example.
-    let identity = Certificate::from_der(
-        include_bytes!("../tests/fixtures/loopback-cert.der").to_vec(),
-        include_bytes!("../tests/fixtures/loopback-key.der").to_vec(),
-    );
+    let identity = Certificate::generate_self_signed()?;
     let pin = identity.fingerprint();
     let credential = b"echo";
     let mut server = Server::<EchoChannels>::bind(
