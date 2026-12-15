@@ -9,11 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sapsan::{Channel, Client, Fingerprint, Limits, channels};
+use sapsan::{Client, Fingerprint, Limits, ReliableOrdered, channels};
 
 channels! {
     struct Layout {
-        messages: MESSAGES = 0 => Channel,
+        MESSAGES = 0 => ReliableOrdered {},
     }
 }
 

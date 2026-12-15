@@ -1,8 +1,10 @@
 //! Queue admission and fragment transmission state.
 
-use super::{Buffers, Pending, SendError, SendOutcome, Spec};
-use crate::{FRAGMENT_SIZE, RetryTiming};
 use std::time::{Duration, Instant};
+
+use crate::{FRAGMENT_SIZE, RetryTiming};
+
+use super::{Buffers, Pending, SendError, SendOutcome, Spec};
 
 pub(crate) fn fragments(bytes: usize) -> usize {
     bytes.div_ceil(FRAGMENT_SIZE).max(1)

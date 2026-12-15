@@ -1,12 +1,14 @@
 //! Apply validated application frames and update acknowledgments.
 
-use super::{Connection, Trace};
+use std::time::Instant;
+
 use crate::{
     ChannelSet, PACKET_SIZE, RetryTiming,
     channel::Part,
     wire::{self, Frame},
 };
-use std::time::{Duration, Instant};
+
+use super::{Connection, Trace};
 
 impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
     /// Processes plaintext from a verified transport session.
@@ -14,6 +16,7 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
         if packet.len() > PACKET_SIZE {
             return;
         }
+        self.metrics.record_packet_received(packet.len(), now);
         while let Some((frame, remaining)) = wire::read(packet) {
             packet = remaining;
             match frame {
@@ -38,10 +41,11 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
                 Frame::Ack {
                     channel,
                     id,
+                    block,
                     bits,
                     base,
-                } => self.ack(channel, id, bits, base, now),
-                Frame::Credit { channel, base } => self.ack(channel, u64::MAX, 0, base, now),
+                } => self.ack(channel, id, block, bits, base, now),
+                Frame::Credit { channel, base } => self.ack(channel, u64::MAX, 0, 0, base, now),
                 Frame::Probe { channel } => {
                     if let Some(state) = self.channels.get_mut(channel)
                         && state.spec.mode.reliable()
@@ -53,27 +57,29 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
         }
     }
 
-    fn ack(&mut self, channel: u8, id: u64, bits: u64, base: u64, now: Instant) {
+    fn ack(&mut self, channel: u8, id: u64, block: u16, bits: u64, base: u64, now: Instant) {
         let Some(state) = self.channels.get_mut(channel) else {
             return;
         };
+        let block_start = usize::from(block) * 64;
         if !state.spec.mode.reliable() {
             let mut acknowledged = bits;
             let mut advanced = false;
             while acknowledged != 0 {
-                let index = acknowledged.trailing_zeros() as usize;
+                let offset = acknowledged.trailing_zeros() as usize;
                 acknowledged &= acknowledged - 1;
-                if let Some(sent) = self.best_effort.remove(&(channel, id, index)) {
-                    self.inflight -= 1;
-                    self.sample = now
-                        .saturating_duration_since(sent)
-                        .clamp(Duration::from_millis(10), Duration::from_secs(5));
-                    self.retry.sample(self.sample);
+                if self.congestion.on_best_effort_ack(
+                    channel,
+                    id,
+                    block_start + offset,
+                    now,
+                    &mut self.retry,
+                ) {
                     advanced = true;
                 }
             }
             if advanced {
-                self.window = (self.window + 1).min(64);
+                self.congestion.grow_window();
             }
             return;
         }
@@ -86,35 +92,24 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
         for entry in &mut buffers.out {
             let Some(entry_id) = entry.id else { break };
             for (index, part) in entry.parts.iter_mut().enumerate() {
-                if entry_id >= base && !(entry_id == id && bits & (1 << index) != 0) {
+                let in_ack_block = entry_id == id
+                    && index >= block_start
+                    && index < block_start + 64
+                    && (bits & (1u64 << (index - block_start))) != 0;
+                if entry_id >= base && !in_ack_block {
                     continue;
                 }
                 if let Part::Sent { at, attempt } = *part {
-                    self.inflight -= 1;
+                    self.congestion
+                        .on_reliable_ack(now, at, attempt, &mut self.retry);
                     *part = Part::Acked;
                     advanced = true;
-                    if attempt == 0 {
-                        self.sample = now
-                            .saturating_duration_since(at)
-                            .clamp(Duration::from_millis(10), Duration::from_secs(5));
-                        self.retry.sample(self.sample);
-                    }
                 }
             }
         }
         if advanced {
             self.queued_bytes -= buffers.remove_finished();
-            self.window = (self.window + 1).min(64);
-        }
-    }
-
-    pub(super) fn on_loss(&mut self, now: Instant) {
-        if self
-            .last_loss
-            .is_none_or(|last| now.saturating_duration_since(last) >= self.sample)
-        {
-            self.window = (self.window / 2).max(2);
-            self.last_loss = Some(now);
+            self.congestion.grow_window();
         }
     }
 }

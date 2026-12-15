@@ -1,5 +1,7 @@
 //! Endpoint lifecycle events.
 
+use sapsan_core::transport::TransportError;
+
 /// Server-assigned ID for one connection. Reconnecting gives a client a fresh ID.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClientId(pub(crate) u64);
@@ -51,8 +53,6 @@ pub enum DisconnectReason {
     /// The protected transport reported a terminal error.
     Transport,
 }
-
-use sapsan_transport::TransportError;
 
 impl From<TransportError> for DisconnectReason {
     fn from(error: TransportError) -> Self {

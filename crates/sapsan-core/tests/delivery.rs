@@ -1,13 +1,9 @@
 use std::time::{Duration, Instant};
 
 use sapsan_core::{
-    AdaptiveRetry, Channel, Connection, Limits, Pending, QueueStrategy, ReadySend, ReliableOrdered,
-    ReliableUnordered, ReturnFull, Scheduler, SendError, SendOutcome, Trace, Unreliable, channels,
+    AdaptiveRetry, Connection, Limits, Pending, QueueStrategy, ReadySend, ReliableOrdered,
+    ReliableUnordered, Scheduler, SendError, SendOutcome, Trace, Unreliable, channels,
 };
-
-type Ordered = Channel<ReliableOrdered, ReturnFull, 8, 16000, 3000, 4, 12000>;
-type Unordered = Channel<ReliableUnordered, ReturnFull, 8, 16000, 3000, 4, 12000>;
-type Disposable = Channel<Unreliable, ReturnFull, 8, 16000, 3000, 4, 12000>;
 
 #[derive(Default)]
 struct ReplaceLargest;
@@ -24,10 +20,22 @@ impl QueueStrategy for ReplaceLargest {
 
 channels! {
     struct Layout {
-        ordered: ORDERED = 1 => Ordered,
-        unordered: UNORDERED = 2 => Unordered,
-        disposable: DISPOSABLE = 3 => Disposable,
-        custom: CUSTOM = 4 => Channel<Unreliable, ReplaceLargest, 1, 16>,
+        ORDERED = 1 => ReliableOrdered { send_slots: 8, send_bytes: 16000, max_message_bytes: 3000, receive_slots: 4, receive_bytes: 12000 },
+        UNORDERED = 2 => ReliableUnordered { send_slots: 8, send_bytes: 16000, max_message_bytes: 3000, receive_slots: 4, receive_bytes: 12000 },
+        DISPOSABLE = 3 => Unreliable { send_slots: 8, send_bytes: 16000, max_message_bytes: 3000, receive_slots: 4, receive_bytes: 12000 },
+        CUSTOM = 4 => Unreliable(ReplaceLargest) { send_slots: 1, send_bytes: 16 },
+    }
+}
+
+channels! {
+    struct LargeLayout {
+        SNAPSHOTS = 0 => ReliableUnordered {
+            send_slots: 4,
+            send_bytes: 512 * 1024,
+            max_message_bytes: 256 * 1024,
+            receive_slots: 4,
+            receive_bytes: 512 * 1024,
+        },
     }
 }
 
@@ -42,27 +50,22 @@ fn new_link() -> Link {
 }
 
 #[test]
-fn named_and_typed_layouts_keep_the_version_one_wire_format() {
+fn layout_encodes_version_two_wire_format_with_32bit_message_limits() {
     channels! {
-        struct Named {
-            DATA = 7 => ReliableOrdered { max_message_bytes: 4000, receive_slots: 5, receive_bytes: 8000 },
+        struct WireCheck {
+            DATA = 7 => ReliableOrdered { max_message_bytes: 200_000, receive_slots: 5, receive_bytes: 400_000 },
             SIGNAL = 200 => Unreliable {},
         }
     }
-    channels! {
-        struct Typed {
-            data: DATA = 7 => Channel<ReliableOrdered, ReturnFull, 64, 65536, 4000, 5, 8000>,
-            signal: SIGNAL = 200 => Channel<Unreliable>,
-        }
-    }
-    let expected = [1, 7, 1, 0x0f, 0xa0, 0, 2, 200, 3, 0x03, 0xe8, 0, 16];
+    let expected = [
+        2, // protocol version 2
+        7, 1, 0x00, 0x03, 0x0d, 0x40, 0, 2, // channel 7: Ordered, 200_000 bytes, window 2
+        200, 3, 0x00, 0x00, 0x03, 0xe8, 0,
+        16, // channel 200: Unreliable, 1000 bytes, window 16
+    ];
     let limits = Limits::default();
     assert_eq!(
-        Connection::<Named>::admission_settings(limits).unwrap(),
-        expected
-    );
-    assert_eq!(
-        Connection::<Typed>::admission_settings(limits).unwrap(),
+        Connection::<WireCheck>::admission_settings(limits).unwrap(),
         expected
     );
 }
@@ -176,6 +179,77 @@ fn fragment_zero_and_its_ack_can_be_lost() {
             ))
         );
     }
+}
+
+#[test]
+fn messages_larger_than_64kb_reassemble_and_recover_from_loss_across_ack_blocks() {
+    let limits = Limits {
+        send_bytes: 512 * 1024,
+        receive_bytes: 512 * 1024,
+        ..Limits::default()
+    };
+    let mut sender = Connection::<LargeLayout>::new(limits).unwrap();
+    let mut receiver = Connection::<LargeLayout>::new(limits).unwrap();
+
+    // 150 KB spans 150 fragments across 3 ACK bitmask blocks (0..64, 64..128, 128..150).
+    let payload: Vec<u8> = (0..150_000usize).map(|i| (i % 251) as u8).collect();
+    sender
+        .send(
+            LargeLayout::SNAPSHOTS,
+            None,
+            payload.clone(),
+            512 * 1024,
+            512 * 1024,
+        )
+        .unwrap();
+
+    let start = Instant::now();
+    let mut now = start;
+    let mut packet = Vec::new();
+    let mut sent_packets = 0usize;
+    let mut delivered = None;
+
+    for _ in 0..400 {
+        // Burst multiple packets per simulated tick.
+        for _ in 0..32 {
+            if !sender.prepare(LargeLayout::SNAPSHOTS, now, &mut packet) {
+                break;
+            }
+            sender.sent(now);
+            sent_packets += 1;
+            // Drop fragments in block 0, block 1, and block 2 on their first attempt.
+            if !matches!(sent_packets, 1 | 70 | 140) {
+                receiver.ingest(&packet, now + Duration::from_millis(10));
+            }
+        }
+        for _ in 0..32 {
+            if !receiver.prepare(
+                LargeLayout::SNAPSHOTS,
+                now + Duration::from_millis(10),
+                &mut packet,
+            ) {
+                break;
+            }
+            receiver.sent(now + Duration::from_millis(10));
+            sender.ingest(&packet, now + Duration::from_millis(20));
+        }
+        if let Some(message) = receiver.receive(LargeLayout::SNAPSHOTS) {
+            delivered = Some(message);
+        }
+        if delivered.is_some() && sender.queued_bytes() == 0 {
+            break;
+        }
+        now += Duration::from_millis(20);
+    }
+
+    assert_eq!(delivered, Some(payload));
+    assert_eq!(sender.queued_bytes(), 0);
+
+    let stats = sender.stats(now);
+    assert!(stats.rtt >= Duration::from_millis(15));
+    assert!(stats.packets_sent >= 153);
+    assert!(stats.bytes_sent_per_sec > 0.0);
+    assert!(stats.packet_loss > 0.0);
 }
 
 #[test]

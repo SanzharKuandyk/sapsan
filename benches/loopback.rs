@@ -1,4 +1,5 @@
 //! Measures allocation calls and active endpoint time on encrypted loopback.
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     collections::VecDeque,
@@ -8,7 +9,7 @@ use std::{
 };
 
 use sapsan::{
-    Certificate, Channel, Client, Limits, PlayerId, Server, ServerConfig, Trace, channels,
+    Certificate, Client, Limits, PlayerId, ReliableOrdered, Server, ServerConfig, Trace, channels,
 };
 
 struct CountingAllocator;
@@ -39,7 +40,7 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 channels! {
     struct Channels {
-        messages: MESSAGES = 0 => Channel,
+        MESSAGES = 0 => ReliableOrdered {},
     }
 }
 

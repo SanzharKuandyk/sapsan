@@ -1,5 +1,7 @@
 //! Ciphertext waiting to be handed to the network.
 
+use std::fmt;
+
 /// A protected datagram awaiting transmission.
 ///
 /// Confirm transmission with [`sent`](Self::sent) after the network accepts
@@ -13,9 +15,7 @@ pub struct Datagram<'transport, 'buffer> {
 
 impl<'transport, 'buffer> Datagram<'transport, 'buffer> {
     /// Borrows new ciphertext and retains it in `pending` if transmission is deferred.
-    ///
-    /// The backend must pass an empty `pending` buffer for a fresh datagram.
-    pub fn fresh(
+    pub(crate) fn fresh(
         bytes: &'buffer [u8],
         pending: &'transport mut Vec<u8>,
         sent_bytes: &'transport mut usize,
@@ -28,7 +28,10 @@ impl<'transport, 'buffer> Datagram<'transport, 'buffer> {
     }
 
     /// Returns ciphertext retained after an earlier send attempt.
-    pub fn retained(pending: &'transport mut Vec<u8>, sent_bytes: &'transport mut usize) -> Self {
+    pub(crate) fn retained(
+        pending: &'transport mut Vec<u8>,
+        sent_bytes: &'transport mut usize,
+    ) -> Self {
         Self {
             fresh: None,
             pending,
@@ -57,8 +60,8 @@ impl Drop for Datagram<'_, '_> {
     }
 }
 
-impl std::fmt::Debug for Datagram<'_, '_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Datagram<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Datagram")
             .field("len", &self.bytes().len())
             .finish_non_exhaustive()

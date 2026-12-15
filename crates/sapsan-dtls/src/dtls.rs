@@ -1,20 +1,55 @@
-//! DTLS handshake and protected datagram processing.
+//! DTLS 1.3 handshake and protected datagram processing.
 
-use dimpl::{Config, Dtls, Output};
 use std::{
-    io,
+    fmt, io,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use sapsan_session::{Datagram, DatagramSession, Poll, TransportError};
+use dimpl::{Config, Dtls, Output};
+use sapsan_core::transport::TransportError;
 
-use crate::{Fingerprint, ServerIdentity, identity::client_identity};
+use crate::{Datagram, Fingerprint, ServerIdentity, identity::client_identity};
 
 /// Time allowed for the DTLS handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Settings shared by protected datagram sessions.
+/// Next result from polling a [`DtlsSession`].
+pub enum SessionPoll<'transport, 'buffer> {
+    /// Internal state advanced. Poll again for more output.
+    Progress,
+    /// Authenticated application bytes.
+    Plaintext(&'buffer [u8]),
+    /// Ciphertext to hand to the network.
+    Datagram(Datagram<'transport, 'buffer>),
+    /// All current output was consumed. The instant is the next DTLS timeout.
+    Idle(Instant),
+    /// The session needs more input before it can emit another datagram.
+    Blocked,
+    /// The caller must provide more output space and poll again.
+    BufferTooSmall { needed: usize },
+    /// The session reached a terminal state.
+    Closed(TransportError),
+}
+
+impl fmt::Debug for SessionPoll<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Progress => f.write_str("Progress"),
+            Self::Plaintext(bytes) => f.debug_tuple("Plaintext").field(&bytes.len()).finish(),
+            Self::Datagram(datagram) => datagram.fmt(f),
+            Self::Idle(at) => f.debug_tuple("Idle").field(at).finish(),
+            Self::Blocked => f.write_str("Blocked"),
+            Self::BufferTooSmall { needed } => f
+                .debug_struct("BufferTooSmall")
+                .field("needed", needed)
+                .finish(),
+            Self::Closed(error) => f.debug_tuple("Closed").field(error).finish(),
+        }
+    }
+}
+
+/// Settings shared by DTLS 1.3 sessions.
 #[derive(Debug, Clone)]
 pub struct DtlsConfig(Arc<Config>);
 
@@ -39,10 +74,7 @@ impl DtlsConfig {
     }
 }
 
-/// A DTLS 1.3 session driven by the caller.
-///
-/// Route datagrams from the same remote address to an instance. After each
-/// input or clock update, poll until idle, blocked or closed.
+/// A DTLS 1.3 session driven directly by the caller (usable in-memory or over UDP).
 #[derive(Debug)]
 pub struct DtlsSession {
     engine: Dtls,
@@ -96,14 +128,12 @@ impl DtlsSession {
     pub fn blocked(&self) -> bool {
         !self.pending.is_empty()
     }
-}
 
-impl DatagramSession for DtlsSession {
     /// Feeds one received UDP datagram into the session.
     ///
     /// # Errors
     /// Returns the terminal error if DTLS cannot continue.
-    fn input(&mut self, ciphertext: &[u8]) -> Result<(), TransportError> {
+    pub fn input(&mut self, ciphertext: &[u8]) -> Result<(), TransportError> {
         if let Some(error) = self.failure {
             return Err(error);
         }
@@ -118,7 +148,7 @@ impl DatagramSession for DtlsSession {
     ///
     /// # Errors
     /// Returns the terminal error if DTLS cannot continue.
-    fn advance(&mut self, now: Instant) -> Result<(), TransportError> {
+    pub fn advance(&mut self, now: Instant) -> Result<(), TransportError> {
         if let Some(error) = self.failure {
             return Err(error);
         }
@@ -129,7 +159,7 @@ impl DatagramSession for DtlsSession {
     }
 
     /// Whether the established session can accept fresh plaintext this pass.
-    fn can_send(&self) -> bool {
+    pub fn can_send(&self) -> bool {
         self.ready() && !self.blocked()
     }
 
@@ -137,7 +167,7 @@ impl DatagramSession for DtlsSession {
     ///
     /// # Errors
     /// Returns an error if the session is unavailable or DTLS cannot queue the record.
-    fn send(&mut self, plaintext: &[u8]) -> Result<(), TransportError> {
+    pub fn send(&mut self, plaintext: &[u8]) -> Result<(), TransportError> {
         if let Some(error) = self.failure {
             return Err(error);
         }
@@ -151,7 +181,7 @@ impl DatagramSession for DtlsSession {
     }
 
     /// Queues a best-effort close notification.
-    fn close(&mut self) {
+    pub fn close(&mut self) {
         let _ = self.engine.close();
     }
 
@@ -159,54 +189,52 @@ impl DatagramSession for DtlsSession {
     ///
     /// A datagram is retained until its transmission is confirmed. Plaintext
     /// borrows the scratch space.
-    fn poll<'transport, 'buffer>(
+    pub fn poll<'transport, 'buffer>(
         &'transport mut self,
         output: &'buffer mut [u8],
-    ) -> Poll<'transport, 'buffer> {
+    ) -> SessionPoll<'transport, 'buffer> {
         if let Some(error) = self.failure {
-            return Poll::Closed(error);
+            return SessionPoll::Closed(error);
         }
         if self.blocked() {
             if !self.can_amplify(self.pending.len()) {
-                return Poll::Blocked;
+                return SessionPoll::Blocked;
             }
-            return Poll::Datagram(Datagram::retained(&mut self.pending, &mut self.sent));
+            return SessionPoll::Datagram(Datagram::retained(&mut self.pending, &mut self.sent));
         }
 
         match self.engine.poll_output(output) {
             Output::Packet(bytes) => {
                 if !self.can_amplify(bytes.len()) {
                     self.pending.extend_from_slice(bytes);
-                    return Poll::Blocked;
+                    return SessionPoll::Blocked;
                 }
-                Poll::Datagram(Datagram::fresh(bytes, &mut self.pending, &mut self.sent))
+                SessionPoll::Datagram(Datagram::fresh(bytes, &mut self.pending, &mut self.sent))
             }
-            Output::Timeout(at) => Poll::Idle(at),
+            Output::Timeout(at) => SessionPoll::Idle(at),
             Output::Connected if self.pin.is_some() && !self.matched => {
-                Poll::Closed(self.fail(TransportError::Certificate))
+                SessionPoll::Closed(self.fail(TransportError::Certificate))
             }
             Output::Connected => {
                 self.ready = true;
-                Poll::Progress
+                SessionPoll::Progress
             }
             Output::PeerCert(der) => {
                 if let Some(pin) = self.pin {
                     self.matched = Fingerprint::of_der(der) == pin;
                     if !self.matched {
-                        return Poll::Closed(self.fail(TransportError::Certificate));
+                        return SessionPoll::Closed(self.fail(TransportError::Certificate));
                     }
                 }
-                Poll::Progress
+                SessionPoll::Progress
             }
-            Output::ApplicationData(bytes) if self.ready => Poll::Plaintext(bytes),
-            Output::CloseNotify => Poll::Closed(self.fail(TransportError::Closed)),
-            Output::BufferTooSmall { needed } => Poll::BufferTooSmall { needed },
-            _ => Poll::Progress,
+            Output::ApplicationData(bytes) if self.ready => SessionPoll::Plaintext(bytes),
+            Output::CloseNotify => SessionPoll::Closed(self.fail(TransportError::Closed)),
+            Output::BufferTooSmall { needed } => SessionPoll::BufferTooSmall { needed },
+            _ => SessionPoll::Progress,
         }
     }
-}
 
-impl DtlsSession {
     fn fail(&mut self, error: TransportError) -> TransportError {
         self.ready = false;
         self.failure = Some(error);

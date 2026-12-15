@@ -1,22 +1,23 @@
 //! Concrete channels and the runtime state shared by their send and receive paths.
 
-mod delivery;
-mod limits;
-mod queue;
-mod receive;
-mod send;
-
-use receive::Assembly;
-use send::Outgoing;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     time::Instant,
 };
 
 pub(crate) use crate::layout::Spec;
+
+mod delivery;
+mod limits;
+mod queue;
+mod receive;
+mod send;
+
 pub use delivery::{Delivery, DeliveryMode, ReliableOrdered, ReliableUnordered, Unreliable};
-pub use limits::{Channel, ChannelDefinition, ChannelLimits};
+pub use limits::ChannelLimits;
 pub use queue::{Pending, QueueStrategy, ReplacePending, ReturnFull, SendError, SendOutcome};
+use receive::Assembly;
+use send::Outgoing;
 pub(crate) use send::{Part, Payload, SendBudget, retry_delay};
 
 /// Mutable state is allocated only for channels declared in this layout.
@@ -64,7 +65,8 @@ pub(crate) struct Buffers {
     pub(crate) next_send: u64,
     pub(crate) remote_base: u64,
     pub(crate) base: u64,
-    pub(crate) acknowledgments: BTreeMap<u64, u64>,
+    /// Pending ACK bitmasks keyed by `(message_id, block_index)` where each block covers 64 parts.
+    pub(crate) acknowledgments: BTreeMap<(u64, u16), u64>,
     pub(crate) credit: bool,
     pub(crate) next_probe: Option<Instant>,
 }

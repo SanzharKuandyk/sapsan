@@ -1,8 +1,0 @@
-[package]
-name = "sapsan-transport"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.100"
-
-[dependencies]
-sapsan-session = { path = "../sapsan-session", version = "0.1.0" }

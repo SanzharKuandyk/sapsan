@@ -1,8 +1,10 @@
 //! Packet scheduling, preparation and socket-send accounting.
 
-use super::{Connection, Trace};
-use crate::{ChannelSet, FRAGMENT_SIZE, PACKET_SIZE, ReadySend, RetryTiming, channel::Part, wire};
 use std::time::{Duration, Instant};
+
+use crate::{ChannelSet, FRAGMENT_SIZE, PACKET_SIZE, ReadySend, RetryTiming, channel::Part, wire};
+
+use super::{Connection, Trace};
 
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -15,6 +17,7 @@ enum Frame {
     },
     Ack {
         id: u64,
+        block: u16,
         bits: u64,
     },
     Credit,
@@ -25,18 +28,32 @@ impl Frame {
     fn size(self) -> usize {
         match self {
             Self::Data { size, .. } => wire::DATA_HEADER + size,
-            Self::Ack { .. } => 26,
-            Self::Credit => 10,
-            Self::Probe => 2,
+            Self::Ack { .. } => wire::ACK_SIZE,
+            Self::Credit => wire::CREDIT_SIZE,
+            Self::Probe => wire::PROBE_SIZE,
         }
     }
 }
 
 pub(super) enum Commit {
-    Data { channel: u8, id: u64, part: usize },
-    Ack { channel: u8, id: u64, bits: u64 },
-    Credit { channel: u8, base: u64 },
-    Probe { channel: u8 },
+    Data {
+        channel: u8,
+        id: u64,
+        part: usize,
+    },
+    Ack {
+        channel: u8,
+        id: u64,
+        block: u16,
+        bits: u64,
+    },
+    Credit {
+        channel: u8,
+        base: u64,
+    },
+    Probe {
+        channel: u8,
+    },
 }
 
 impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
@@ -47,7 +64,7 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
 
     /// Appends queued work that can use the next packet for this client.
     pub fn ready_sends(&self, client: u64, now: Instant, output: &mut Vec<ReadySend>) {
-        if !self.prepared.is_empty() || self.next_send.is_some_and(|deadline| now < deadline) {
+        if !self.prepared.is_empty() {
             return;
         }
         for &channel in C::ids() {
@@ -61,24 +78,23 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
         }
     }
 
-    #[doc(hidden)]
-    pub fn candidates(&self, client: u64, now: Instant, output: &mut Vec<ReadySend>) {
-        self.ready_sends(client, now, output);
-    }
-
     fn frame(&self, channel: u8, now: Instant) -> Option<Frame> {
         let state = self.channels.get(channel)?;
         let spec = state.spec;
         let buffers = &state.buffers;
-        if let Some((&id, &bits)) = buffers.acknowledgments.first_key_value() {
-            return Some(Frame::Ack { id, bits });
+        if let Some((&(id, block), &bits)) = buffers.acknowledgments.first_key_value() {
+            return Some(Frame::Ack { id, block, bits });
         }
         if buffers.credit {
             return Some(Frame::Credit);
         }
-        if let Some((index, part)) =
-            buffers.candidate(spec, now, &self.retry, self.inflight, self.window)
-        {
+        if let Some((index, part)) = buffers.candidate(
+            spec,
+            now,
+            &self.retry,
+            self.congestion.inflight(),
+            self.congestion.window(),
+        ) {
             let size = (buffers.out[index].payload.bytes().len() - part * FRAGMENT_SIZE)
                 .min(FRAGMENT_SIZE);
             return Some(Frame::Data { index, part, size });
@@ -93,16 +109,18 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
         None
     }
 
-    /// Builds one packet. Call `sent` after the socket accepts it.
+    /// Builds one packet. Call `sent` after the transport accepts it.
     ///
     /// Keep the resulting bytes across backpressure. A prepared message is
     /// reserved for transmission and is ineligible for queue replacement.
     pub fn prepare(&mut self, first: u8, now: Instant, output: &mut Vec<u8>) -> bool {
-        if !self.prepared.is_empty() || self.next_send.is_some_and(|deadline| now < deadline) {
+        if !self.prepared.is_empty() {
             return false;
         }
         output.clear();
         let mut fresh = 0;
+        let window = self.congestion.window();
+        let inflight = self.congestion.inflight();
         for channel in
             std::iter::once(first).chain(C::ids().iter().copied().filter(|id| *id != first))
         {
@@ -120,7 +138,7 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
                 Frame::Data { index, part, size } => {
                     let entry = &mut buffers.out[index];
                     let is_fresh = matches!(entry.parts[part], Part::Unsent);
-                    if is_fresh && self.inflight + fresh >= self.window {
+                    if is_fresh && inflight + fresh >= window {
                         continue;
                     }
                     fresh += usize::from(is_fresh);
@@ -147,9 +165,14 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
                     );
                     Commit::Data { channel, id, part }
                 }
-                Frame::Ack { id, bits } => {
-                    wire::ack(output, channel, id, bits, buffers.base);
-                    Commit::Ack { channel, id, bits }
+                Frame::Ack { id, block, bits } => {
+                    wire::ack(output, channel, id, block, bits, buffers.base);
+                    Commit::Ack {
+                        channel,
+                        id,
+                        block,
+                        bits,
+                    }
                 }
                 Frame::Credit => {
                     wire::credit(output, channel, buffers.base);
@@ -174,6 +197,7 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
         if self.prepared.is_empty() {
             return;
         }
+        self.metrics.record_packet_sent(self.prepared_bytes, now);
         self.record(Trace::PacketSent {
             bytes: self.prepared_bytes,
             frames: self.prepared.len(),
@@ -183,8 +207,6 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
             self.commit(commit, now);
         }
         self.prepared = prepared;
-        let delay = (self.sample / self.window as u32).max(Duration::from_millis(1));
-        self.next_send = now.checked_add(delay);
     }
 
     fn commit(&mut self, commit: Commit, now: Instant) {
@@ -208,28 +230,24 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
                 let retry = matches!(previous, Part::Sent { .. });
                 entry.parts[part] = match previous {
                     Part::Unsent if reliable => {
-                        self.inflight += 1;
+                        self.congestion.on_reliable_sent();
+                        self.metrics.record_frame_sent(now);
                         Part::Sent {
                             at: now,
                             attempt: 0,
                         }
                     }
                     Part::Sent { attempt, .. } => {
-                        if self
-                            .last_loss
-                            .is_none_or(|last| now.saturating_duration_since(last) >= self.sample)
-                        {
-                            self.window = (self.window / 2).max(2);
-                            self.last_loss = Some(now);
-                        }
+                        self.congestion.on_loss(now);
+                        self.metrics.record_frames_lost(1, now);
                         Part::Sent {
                             at: now,
                             attempt: attempt.saturating_add(1),
                         }
                     }
                     Part::Unsent => {
-                        self.best_effort.insert((channel, id, part), now);
-                        self.inflight += 1;
+                        self.congestion.on_best_effort_sent(channel, id, part, now);
+                        self.metrics.record_frame_sent(now);
                         Part::Acked
                     }
                     _ => Part::Acked,
@@ -244,11 +262,13 @@ impl<C: ChannelSet, R: RetryTiming> Connection<C, R> {
                     retry,
                 });
             }
-            Commit::Ack { id, bits, .. } => {
-                if let Some(remaining) = buffers.acknowledgments.get_mut(&id) {
+            Commit::Ack {
+                id, block, bits, ..
+            } => {
+                if let Some(remaining) = buffers.acknowledgments.get_mut(&(id, block)) {
                     *remaining &= !bits;
                     if *remaining == 0 {
-                        buffers.acknowledgments.remove(&id);
+                        buffers.acknowledgments.remove(&(id, block));
                     }
                 }
             }

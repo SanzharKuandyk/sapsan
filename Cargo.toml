@@ -7,20 +7,20 @@ rust-version = "1.100"
 [workspace]
 members = [
     "crates/sapsan-core",
-    "crates/sapsan-transport",
-    "crates/sapsan-session",
     "crates/sapsan-dtls",
+    "crates/sapsan-steam",
 ]
 resolver = "3"
 
 [features]
 default = ["dtls"]
 dtls = ["dep:sapsan-dtls"]
+steam = ["dep:sapsan-steam"]
 
 [dependencies]
 sapsan-core = { path = "crates/sapsan-core", version = "0.1.0" }
-sapsan-transport = { path = "crates/sapsan-transport", version = "0.1.0" }
 sapsan-dtls = { path = "crates/sapsan-dtls", version = "0.1.0", optional = true }
+sapsan-steam = { path = "crates/sapsan-steam", version = "0.1.0", optional = true }
 
 [[example]]
 name = "echo"

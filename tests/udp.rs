@@ -6,10 +6,9 @@ use std::{
 };
 
 use sapsan::{
-    AdaptiveRetry, Certificate, Channel, Client, DefaultProfile, DeficitRoundRobin,
-    DisconnectReason, EndpointProfile, EndpointSettings, Event, Fingerprint, Limits, PlayerId,
-    ReliableOrdered, ReplacePending, SendError, SendOutcome, Server, ServerConfig, ServerEvent,
-    Trace, Unreliable, channels,
+    AdaptiveRetry, Certificate, Client, DeficitRoundRobin, DisconnectReason, EndpointProfile,
+    EndpointSettings, Event, Fingerprint, Limits, PlayerId, ReliableOrdered, ReplacePending,
+    SendError, SendOutcome, Server, ServerConfig, ServerEvent, Trace, Unreliable, channels,
 };
 
 channels! {
@@ -18,9 +17,22 @@ channels! {
         REPLACEABLE = 2 => Unreliable(ReplacePending) { send_slots: 1, send_bytes: 32, max_message_bytes: 64 },
     }
 }
+
 channels! {
     struct Different {
-        other: OTHER = 9 => Channel,
+        OTHER = 9 => ReliableOrdered {},
+    }
+}
+
+channels! {
+    struct BurstLayout {
+        SNAPSHOTS = 0 => ReliableOrdered {
+            send_slots: 4,
+            send_bytes: 256 * 1024,
+            max_message_bytes: 128 * 1024,
+            receive_slots: 4,
+            receive_bytes: 256 * 1024,
+        },
     }
 }
 
@@ -44,6 +56,8 @@ fn profile_controls_the_admission_deadline() {
             admission_timeout: Duration::from_millis(40),
             ..EndpointSettings::DEFAULT
         };
+        type Scheduler = DeficitRoundRobin;
+        type Retry = AdaptiveRetry;
     }
 
     let silent_peer = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
@@ -76,11 +90,13 @@ fn admission_starts_keepalives_before_the_next_join_retry() {
             idle_timeout: Duration::from_millis(120),
             ..EndpointSettings::DEFAULT
         };
+        type Scheduler = DeficitRoundRobin;
+        type Retry = AdaptiveRetry;
     }
 
     let identity = certificate();
     let pin = identity.fingerprint();
-    let mut server = Server::<Layout, FastIdle>::bind(
+    let mut server = Server::<Layout, PlayerId, FastIdle>::bind(
         ("127.0.0.1", 0),
         identity,
         ServerConfig::default(),
@@ -127,8 +143,10 @@ fn encrypted_messages_and_queue_pressure() {
             packets_per_pass: 2,
             ..EndpointSettings::DEFAULT
         };
+        type Scheduler = DeficitRoundRobin;
+        type Retry = AdaptiveRetry;
     }
-    type ConfiguredServer = Server<Layout, Loopback>;
+    type ConfiguredServer = Server<Layout, PlayerId, Loopback>;
     type ConfiguredClient = Client<Layout, Loopback>;
     let identity = certificate();
     let pin = identity.fingerprint();
@@ -215,6 +233,9 @@ fn encrypted_messages_and_queue_pressure() {
     }
     assert_eq!(received, [vec![9; 2500], vec![8]]);
     assert_eq!(replacement, Some((id, vec![2; 20])));
+    let server_stats = server.stats(id, now).unwrap();
+    assert!(server_stats.packets_sent > 0);
+    assert!(server_stats.bytes_sent_per_sec > 0.0);
     client.disconnect(now).unwrap();
     server.tick(now).unwrap();
     assert_eq!(
@@ -230,6 +251,65 @@ fn encrypted_messages_and_queue_pressure() {
         client.send(Layout::RELIABLE, vec![1]),
         Err(SendError::Disconnected(vec![1]))
     );
+}
+
+#[test]
+fn large_burst_transfers_in_few_20hz_ticks_with_telemetry() {
+    let identity = certificate();
+    let pin = identity.fingerprint();
+    let mut server =
+        Server::<BurstLayout>::bind(("127.0.0.1", 0), identity, ServerConfig::default(), |_| {
+            Some(PlayerId(1))
+        })
+        .unwrap();
+    let mut now = Instant::now();
+    let mut client = Client::<BurstLayout>::connect(
+        ("127.0.0.1", 0),
+        server.local_addr().unwrap(),
+        pin,
+        b"",
+        Limits::default(),
+        now,
+    )
+    .unwrap();
+    for _ in 0..100 {
+        client.tick(now).unwrap();
+        server.tick(now).unwrap();
+        now += Duration::from_millis(50);
+        if client.id().is_some() {
+            break;
+        }
+    }
+    let id = client.id().expect("admitted");
+
+    // 70 KB (> 64 KB old cap, 70 fragments) must burst over 20 Hz ticks rapidly.
+    let payload: Vec<u8> = (0..70_000usize).map(|i| (i % 239) as u8).collect();
+    server
+        .send(id, BurstLayout::SNAPSHOTS, payload.clone())
+        .unwrap();
+
+    let mut ticks = 0;
+    let mut received = None;
+    for _ in 0..20 {
+        ticks += 1;
+        server.tick(now).unwrap();
+        client.tick(now).unwrap();
+        now += Duration::from_millis(50);
+        if let Some(message) = client.receive(BurstLayout::SNAPSHOTS) {
+            received = Some(message);
+            break;
+        }
+    }
+    assert_eq!(received, Some(payload));
+    // Without burst flushing this would take 70+ ticks; with window bursting it finishes in <= 10.
+    assert!(ticks <= 10, "70 KB burst took {ticks} ticks at 20 Hz");
+
+    let client_stats = client.stats(now).unwrap();
+    assert!(client_stats.packets_received >= 70);
+    assert!(client_stats.bytes_received_per_sec >= 70_000.0);
+
+    server.disconnect_all(now).unwrap();
+    assert_eq!(server.connected_clients().len(), 0);
 }
 
 #[test]
@@ -482,7 +562,7 @@ fn healthy_client_makes_progress_during_an_ack_stall() {
 fn split_loop_routes_by_client_and_releases_shared_send_budget() {
     use std::sync::Arc;
 
-    type AccountServer = Server<Layout, DefaultProfile, DeficitRoundRobin, AdaptiveRetry, String>;
+    type AccountServer = Server<Layout, String>;
     let identity = certificate();
     let pin = identity.fingerprint();
     let config = ServerConfig {

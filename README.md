@@ -4,11 +4,11 @@ Message-oriented UDP networking for Rust. The channel API is inspired by [Renet]
 
 ## Features
 
-- Reliable ordered, reliable unordered, and unreliable channels.
+- Reliable ordered, reliable unordered, and unreliable channels with fragmentation up to 1 MiB.
 - Compile-time channel limits and configurable queue, scheduling, and retry policies.
-- Bounded queues and fragmentation for larger messages. Failed sends return the payload.
-- Nonblocking `Client` and `Server` driven by your application's `tick` loop.
-- DTLS 1.3 by default, with a pinned server certificate and an application credential check.
+- Bounded queues, burst congestion control, and per-connection telemetry (RTT, loss, throughput).
+- Nonblocking `Client` and `Server` driven by your application's `poll`/`flush` (or `tick`) loop.
+- Pluggable transports: DTLS 1.3 over UDP by default, optional Steam NetworkingSockets (`steam` feature), or custom backends.
 
 ## Example
 

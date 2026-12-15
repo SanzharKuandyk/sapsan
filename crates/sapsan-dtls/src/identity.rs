@@ -1,9 +1,10 @@
 //! DTLS certificate inputs, fingerprinting and backend key conversion.
 
+use std::io;
+
 use dimpl::DtlsCertificate;
 use p256::{elliptic_curve::Generate, pkcs8::EncodePrivateKey};
 use sha2::{Digest, Sha256};
-use std::io;
 
 /// SHA-256 fingerprint of the exact server leaf certificate in DER.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

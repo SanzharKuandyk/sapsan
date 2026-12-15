@@ -1,4 +1,4 @@
-//! Default endpoint constructors for the optional DTLS backend.
+//! Default UDP + DTLS 1.3 constructors and socket helpers for [`Client`] and [`Server`].
 
 use std::{
     io,
@@ -6,23 +6,20 @@ use std::{
     time::Instant,
 };
 
-use sapsan_dtls::{DtlsConfig, DtlsServer, DtlsSession};
+use sapsan_dtls::{DtlsClient, DtlsServer};
 
 use crate::{
-    Certificate, ChannelSet, Client, EndpointProfile, Fingerprint, Limits, RetryTiming, Scheduler,
-    Server, ServerConfig,
+    Certificate, ChannelSet, Client, EndpointProfile, Fingerprint, Limits, Server, ServerConfig,
 };
 
-impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming>
-    Client<C, P, S, R, DtlsSession>
-{
-    /// Binds a local socket and starts the DTLS handshake.
+impl<C: ChannelSet, P: EndpointProfile> Client<C, P, DtlsClient> {
+    /// Binds a local UDP socket and starts the DTLS 1.3 handshake.
     ///
     /// Provision the expected server certificate pin through a trusted channel.
     ///
     /// # Errors
     /// Returns an error when the limits or credential are invalid, the socket
-    /// cannot bind, or the transport cannot start.
+    /// cannot bind, or the DTLS session cannot start.
     pub fn connect(
         local: impl ToSocketAddrs,
         remote: SocketAddr,
@@ -31,24 +28,29 @@ impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming>
         limits: Limits,
         now: Instant,
     ) -> io::Result<Self> {
-        Self::connect_with_transport(
+        const { P::SETTINGS.validate() };
+        let transport = DtlsClient::connect(
             local,
             remote,
-            credential,
-            limits,
+            pin,
+            P::SETTINGS.max_datagram_bytes,
+            P::SETTINGS.packets_per_pass,
             now,
-            |max_datagram, now| DtlsSession::client(&DtlsConfig::new(max_datagram)?, pin, now),
-        )
+        )?;
+        Self::with_transport(transport, credential, limits, now)
+    }
+
+    /// Returns the bound local UDP socket address.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.transport().local_addr()
     }
 }
 
-impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming, Identity: Clone>
-    Server<C, P, S, R, Identity, DtlsSession>
-{
-    /// Binds a DTLS server and installs the application's credential check.
+impl<C: ChannelSet, Identity: Clone, P: EndpointProfile> Server<C, Identity, P, DtlsServer> {
+    /// Binds a UDP + DTLS 1.3 server and installs the application's credential check.
     ///
-    /// The callback returns the server's configured identity type. The library
-    /// calls it after the protected session is established.
+    /// The callback returns the server's configured `Identity` type and is called
+    /// only after the protected DTLS session is established.
     ///
     /// # Errors
     /// Returns an error when the server's limits or certificate are invalid
@@ -57,10 +59,23 @@ impl<C: ChannelSet, P: EndpointProfile, S: Scheduler, R: RetryTiming, Identity: 
         addr: impl ToSocketAddrs,
         certificate: Certificate,
         config: ServerConfig,
-        authorize: impl FnMut(&[u8]) -> Option<Identity> + Send + 'static,
+        mut authorize: impl FnMut(&[u8]) -> Option<Identity> + Send + 'static,
     ) -> io::Result<Self> {
-        Self::bind_with_transport(addr, config, authorize, |max_datagram| {
-            DtlsServer::new(certificate, max_datagram)
+        const { P::SETTINGS.validate() };
+        let transport = DtlsServer::bind(
+            addr,
+            certificate,
+            P::SETTINGS.max_datagram_bytes,
+            P::SETTINGS.packets_per_pass,
+            config.max_handshakes,
+        )?;
+        Self::with_transport(transport, config, move |_, credential| {
+            authorize(credential)
         })
+    }
+
+    /// Returns the bound local UDP socket address.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.transport().local_addr()
     }
 }
