@@ -157,9 +157,10 @@ pub trait ChannelSet: Default {
 /// ```
 #[macro_export]
 macro_rules! channels {
-    ($vis:vis struct $name:ident {
+    ($(#[$meta:meta])* $vis:vis struct $name:ident {
         $($channel:ident = $id:literal => $mode:ident $(($policy:ty))? { $($setting:ident: $value:expr),* $(,)? }),+ $(,)?
     }) => {
+        $(#[$meta])*
         #[derive(Default)]
         #[allow(non_snake_case, reason = "channel names also identify their private queue policies")]
         $vis struct $name {

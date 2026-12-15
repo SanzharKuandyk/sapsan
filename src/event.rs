@@ -1,10 +1,25 @@
 //! Endpoint lifecycle events.
 
+use std::fmt;
+
 use sapsan_core::transport::TransportError;
 
 /// Server-assigned ID for one connection. Reconnecting gives a client a fresh ID.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClientId(pub(crate) u64);
+
+impl ClientId {
+    /// Returns the raw server-assigned numeric identifier for this connection.
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for ClientId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 /// Player identity assigned by the game during admission.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

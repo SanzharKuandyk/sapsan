@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io,
     marker::PhantomData,
+    sync::Mutex,
     time::Instant,
 };
 
@@ -79,7 +80,7 @@ pub struct Server<
     clients: BTreeMap<ClientId, ConnectedClient<Identity>>,
     next_id: u64,
     queued_bytes: usize,
-    authorizer: Box<Authorize<Identity>>,
+    authorizer: Mutex<Box<Authorize<Identity>>>,
     scheduler: P::Scheduler,
     ready: Vec<ReadySend>,
     peers: Vec<PeerId>,
@@ -128,7 +129,7 @@ impl<C: ChannelSet, Identity: Clone, P: EndpointProfile, T: ServerTransport>
             clients: BTreeMap::new(),
             next_id: 1,
             queued_bytes: 0,
-            authorizer: Box::new(authorize),
+            authorizer: Mutex::new(Box::new(authorize)),
             scheduler: <P::Scheduler as Default>::default(),
             ready: Vec::new(),
             peers: Vec::new(),

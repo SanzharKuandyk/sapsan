@@ -1,6 +1,6 @@
 //! Transport polling and multi-packet burst scheduling for a server tick.
 
-use std::{io, time::Instant};
+use std::{io, sync::PoisonError, time::Instant};
 
 use sapsan_core::transport::{PeerId, ServerTransport, ServerTransportEvent};
 
@@ -40,6 +40,7 @@ impl<C: ChannelSet, Identity: Clone, P: EndpointProfile, T: ServerTransport>
                 events,
                 ..
             } = self;
+            let authorizer = authorizer.get_mut().unwrap_or_else(PoisonError::into_inner);
             transport.poll(now, &mut |event| match event {
                 ServerTransportEvent::Connected { peer, identity } => {
                     if sessions.contains_key(&peer) {

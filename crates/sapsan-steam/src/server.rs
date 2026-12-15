@@ -1,6 +1,11 @@
 //! Steam NetworkingSockets P2P server transport.
 
-use std::{collections::BTreeMap, io, time::Instant};
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Mutex, PoisonError},
+    time::Instant,
+};
 
 use sapsan_core::transport::{PeerId, ServerTransport, ServerTransportEvent, TransportError};
 use steamworks::{
@@ -43,7 +48,7 @@ struct PeerSlot {
 /// Steam NetworkingSockets P2P server transport implementing [`ServerTransport`].
 pub struct SteamServer {
     client: Client,
-    listen_socket: ListenSocket,
+    listen_socket: Mutex<ListenSocket>,
     poll_group: NetPollGroup,
     max_clients: usize,
     access_permission: AccessPermission,
@@ -75,7 +80,7 @@ impl SteamServer {
         let poll_group = sockets.create_poll_group();
         Ok(Self {
             client: client.clone(),
-            listen_socket,
+            listen_socket: Mutex::new(listen_socket),
             poll_group,
             max_clients: config.max_clients,
             access_permission: config.access_permission,
@@ -129,7 +134,12 @@ impl ServerTransport for SteamServer {
     ) -> io::Result<()> {
         self.client.run_callbacks();
 
-        while let Some(event) = self.listen_socket.try_receive_event() {
+        while let Some(event) = self
+            .listen_socket
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .try_receive_event()
+        {
             match event {
                 ListenSocketEvent::Connecting(request) => {
                     let Some(steam_id) = request.remote().steam_id() else {
